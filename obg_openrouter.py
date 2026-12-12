@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+# OBG AI PRO (OpenRouter) - وضع عادي (بحث وفتح مواقع) + وضع مطوّر (خطة بموافقة + تنفيذ في Termux)
+import os, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
+import urllib.parse, urllib.request, urllib.error, html
+from pathlib import Path
+from html.parser import HTMLParser
+from flask import Flask, request, jsonify, Response
+
+APP_NAME = "OBG AI PRO"
+API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+API_URL = os.environ.get("OPENROUTER_API_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
+MODEL = os.environ.get("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash").strip()
+MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "8192"))  # حد طول الرد؛ يمنع خطأ 402 بسبب الرصيد القليل
+USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # 1 = تفعيل reasoning (أبطأ وأغلى)
+HOST = os.environ.get("OBG_HOST", "127.0.0.1")
+PORT = int(os.environ.get("OBG_PORT", "5000"))
+HOME = Path.home().resolve()
+WORK_DIR = Path(os.environ.get("OBG_WORK_DIR", str(HOME / "obg_workspace"))).expanduser().resolve()
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+LOG_PATH = WORK_DIR / "obg_terminal.log"
+PROFILE_PATH = WORK_DIR / "environment_profile.json"
+CONFIG_PATH = WORK_DIR / "config_openrouter.json"
+
+def load_config():
+    global API_KEY, API_URL, MODEL
+    try:
+        if CONFIG_PATH.exists():
+            c = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            API_KEY = str(c.get("api_key") or API_KEY).strip()
+            API_URL = str(c.get("api_url") or API_URL).strip()
+            MODEL = str(c.get("model") or MODEL).strip()
+    except Exception:
+        pass
+
+def mask_key(k):
+    k = str(k or "")
+    if not k: return "غير مضبوط"
+    return (k[:8] + "…" + k[-4:]) if len(k) > 16 else "••••••••"
+
+def save_config(key, url, model):
+    global API_KEY, API_URL, MODEL
+    key, url, model = str(key or "").strip(), str(url or "").strip(), str(model or "").strip()
+    if url and not url.startswith(("https://", "http://")): raise ValueError("رابط API يجب أن يبدأ بـ https://")
+    if key and (len(key) < 8 or re.search(r"\s", key)): raise ValueError("المفتاح غير صالح.")
+    if key: API_KEY = key
+    if url: API_URL = url
+    if model: MODEL = model
+    fd = os.open(str(CONFIG_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"api_key": API_KEY, "api_url": API_URL, "model": MODEL}, f, ensure_ascii=False)
+    try: os.chmod(str(CONFIG_PATH), 0o600)
+    except OSError: pass
+
+load_config()
+MAX_BODY = 14 * 1024 * 1024
+MAX_STEPS = int(os.environ.get("OBG_MAX_STEPS", "150"))
+COMMAND_TIMEOUT = 600
+MAX_OUTPUT = 24000
+API_RETRIES = 6
+CONTEXT_LIMIT = 110000
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
+app.config["JSON_AS_ASCII"] = False
+log_lock = threading.RLock()
+task_lock = threading.Lock()
+sessions_lock = threading.RLock()
+jobs_lock = threading.RLock()
+sessions, jobs = {}, {}
+terminal_lines = []
+terminal_seq = 0
+profile = {}
+try:
+    if PROFILE_PATH.exists():
+        profile = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+except Exception:
+    profile = {}
+
+SHELL = "/data/data/com.termux/files/usr/bin/bash"
+if not Path(SHELL).exists():
+    SHELL = shutil.which("bash") or "/bin/sh"
+
+# ---------------- أدوات مساعدة ----------------
+def redact(value):
+    s = str(value)
+    if API_KEY:
+        s = s.replace(API_KEY, "[API KEY HIDDEN]")
+    return re.sub(r"(dlm_live_|sk-or-v1-)[A-Za-z0-9_-]+", "[API KEY HIDDEN]", s)
+
+def terminal_log(text, echo=True):
+    global terminal_seq
+    text = redact(text)
+    with log_lock:
+        for line in str(text).splitlines() or [""]:
+            terminal_seq += 1
+            item = {"id": terminal_seq, "time": time.strftime("%H:%M:%S"), "text": line[:3000]}
+            terminal_lines.append(item)
+            if len(terminal_lines) > 1500:
+                del terminal_lines[:400]
+            try:
+                with LOG_PATH.open("a", encoding="utf-8") as f:
+                    f.write("[%s] %s\n" % (item["time"], line[:3000]))
+            except OSError:
+                pass
+            if echo:
+                try:
+                    print("[OBG] " + line[:3000], flush=True)
+                except Exception:
+                    pass
+
+def allowed_path(raw):
+    raw = str(raw or "").strip()
+    if not raw:
+        raise ValueError("اكتب مساراً.")
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = HOME / p
+    p = p.resolve()
+    roots = [HOME]
+    shared = HOME / "storage" / "shared"
+    if shared.exists():
+        roots.append(shared.resolve())
+    if not any(p == r or r in p.parents for r in roots):
+        raise ValueError("المسار خارج Termux home أو التخزين المشترك.")
+    return p
+
+def kill_proc(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try: proc.terminate()
+        except Exception: pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+
+def clean_html(s):
+    return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", s))).strip()
+
+def environment_report():
+    cmds = [("النظام", "uname -a"), ("Python", "python --version"), ("Termux", "termux-info 2>/dev/null | head -30"),
+            ("الحزم", "pkg list-installed 2>/dev/null | head -150"), ("المساحة", "df -h $HOME"), ("المجلد", "pwd")]
+    parts = []
+    for label, cmd in cmds:
+        try:
+            r = subprocess.run([SHELL, "-lc", cmd], cwd=str(HOME), capture_output=True, text=True,
+                               timeout=20, stdin=subprocess.DEVNULL)
+            out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+            parts.append("## %s\n%s" % (label, out[:3500] or "غير متاح"))
+        except Exception as e:
+            parts.append("## %s\n%s" % (label, e))
+    return "\n\n".join(parts)
+
+def save_profile(text):
+    global profile
+    profile = {"description": str(text or "")[:4000], "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "detected": environment_report()}
+    try:
+        PROFILE_PATH.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    terminal_log("تم حفظ بيئة العمل وفحص Termux.")
+    return profile
+
+# ---------------- الويب ----------------
+UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) OBG-AI-Termux/5.0"}
+
+def real_url(href):
+    href = html.unescape(href)
+    if href.startswith("//"):
+        href = "https:" + href
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+    return urllib.parse.unquote(q["uddg"][0]) if "uddg" in q else href
+
+def search_web(query):
+    q = str(query or "").strip()[:500]
+    if not q:
+        return "عبارة البحث فارغة."
+    req = urllib.request.Request("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q), headers=UA)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        page = r.read().decode("utf-8", "replace")
+    links = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page, re.S | re.I)
+    snips = re.findall(r'<(?:a|div)[^>]+class="result__snippet"[^>]*>(.*?)</(?:a|div)>', page, re.S | re.I)
+    out = []
+    for i, (href, title) in enumerate(links[:8]):
+        snip = clean_html(snips[i]) if i < len(snips) else ""
+        out.append("%d. %s\n%s\n%s" % (i + 1, clean_html(title), real_url(href), snip))
+    return "\n\n".join(out) or "لم يتم استخراج نتائج. جرّب عبارة أخرى."
+
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.parts = []; self.skip = 0
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "svg"): self.skip += 1
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg") and self.skip: self.skip -= 1
+    def handle_data(self, data):
+        if not self.skip and data.strip(): self.parts.append(data.strip())
+
+def fetch_page(url):
+    url = str(url or "").strip()
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("الرابط يجب أن يبدأ بـ http:// أو https://")
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read(1_500_000).decode("utf-8", "replace"); final = r.geturl()
+    p = TextExtractor(); p.feed(raw)
+    return "URL: %s\n\n%s" % (final, "\n".join(p.parts)[:14000])
+
+def see_image(url):
+    url = str(url or "").strip()
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("رابط غير صالح.")
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        raw = r.read(4_000_001)
+    if len(raw) > 4_000_000: raise ValueError("الصورة أكبر من 4MB.")
+    if not ctype.startswith("image/"): raise ValueError("الرابط ليس صورة (%s)." % (ctype or "؟"))
+    return "data:%s;base64,%s" % (ctype, base64.b64encode(raw).decode())
+
+def download(url, path):
+    url = str(url or "").strip()
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("رابط غير صالح.")
+    p = allowed_path(path); p.parent.mkdir(parents=True, exist_ok=True)
+    size = 0
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=60) as r, open(str(p) + ".part", "wb") as f:
+        while True:
+            chunk = r.read(65536)
+            if not chunk: break
+            size += len(chunk)
+            if size > 80 * 1024 * 1024:
+                raise ValueError("الملف أكبر من 80MB.")
+            f.write(chunk)
+    os.replace(str(p) + ".part", str(p))
+    terminal_log("تم التنزيل: %s (%d bytes)" % (p, size))
+    return "تم التنزيل: %s (%d bytes)" % (p, size)
+
+# ---------------- الأوامر ----------------
+def command_guard(command):
+    c = command.strip()
+    if len(c) > 8000: return "الأمر أطول من الحد."
+    bad = [r"(^|[;&|\s])rm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(/|~|\$HOME|\"\$HOME\")(\s|$|/\*)",
+           r"(^|[;&|\s])mkfs(\.|\s)", r"(^|[;&|\s])dd\s+if=", r"(^|[;&|\s])(reboot|shutdown|poweroff)(\s|$)",
+           r"(^|[;&|\s])su(\s|$)", r":\(\)\s*\{", r">\s*/dev/(sd|mmcblk|block)", r"chmod\s+-R\s+777\s+/",
+           r"curl[^\n|]*\|\s*(sudo\s+)?(bash|sh)", r"wget[^\n|]*\|\s*(sudo\s+)?(bash|sh)"]
+    if any(re.search(p, c, re.I) for p in bad):
+        return "رُفض الأمر لأنه قد يمسح النظام أو يسبب ضرراً واسعاً. استخدم بديلاً أضيق أو نفّذه يدوياً."
+    return None
+
+def stream_process(proc, bucket, done, label):
+    try:
+        for line in iter(proc.stdout.readline, ""):
+            if not line: break
+            bucket.append(line)
+            terminal_log("[%s] %s" % (label, line.rstrip()))
+            if sum(len(x) for x in bucket) > MAX_OUTPUT * 2:
+                bucket[:] = bucket[-200:]
+    except Exception as e:
+        terminal_log("[%s] خطأ قراءة: %s" % (label, e))
+    finally:
+        try: proc.stdout.close()
+        except Exception: pass
+        done.set()
+
+def spawn(command):
+    env = {**os.environ, "OBG_WORK_DIR": str(WORK_DIR), "DEBIAN_FRONTEND": "noninteractive", "PYTHONUNBUFFERED": "1"}
+    return subprocess.Popen([SHELL, "-lc", command], cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, text=True, errors="replace", bufsize=1, env=env,
+                            start_new_session=True)
+
+def run_command(command, timeout=120, stop=None):
+    command = str(command or "").strip()
+    if not command: return "لم يحدد أمر."
+    blocked = command_guard(command)
+    if blocked: return blocked
+    try: timeout = max(1, min(int(timeout), COMMAND_TIMEOUT))
+    except Exception: timeout = 120
+    terminal_log("$ " + command)
+    try:
+        proc = spawn(command)
+        bucket, done = [], threading.Event()
+        threading.Thread(target=stream_process, args=(proc, bucket, done, "CMD"), daemon=True).start()
+        t0, code = time.time(), None
+        while True:
+            code = proc.poll()
+            if code is not None: break
+            if stop is not None and stop.is_set():
+                kill_proc(proc); code = -998; terminal_log("أوقفها المستخدم."); break
+            if time.time() - t0 > timeout:
+                kill_proc(proc); code = -999; terminal_log("انتهت المهلة وأُوقفت العملية."); break
+            time.sleep(0.2)
+        done.wait(3)
+        out = "".join(bucket)[-MAX_OUTPUT:]
+        terminal_log("انتهى الأمر: exit_code=%s" % code)
+        hint = "\n(انتهت المهلة؛ استخدم <start> للعمليات الطويلة)" if code == -999 else ""
+        return "exit_code=%s\n%s%s" % (code, out or "(لا يوجد إخراج)", hint)
+    except Exception as e:
+        return "فشل تشغيل الأمر: %s" % e
+
+def start_background(command):
+    command = str(command or "").strip()
+    if not command: return "لم يحدد أمر."
+    blocked = command_guard(command)
+    if blocked: return blocked
+    sid = uuid.uuid4().hex[:8]
+    terminal_log("$ [BACKGROUND] " + command)
+    proc = spawn(command)
+    bucket, done = [], threading.Event()
+    threading.Thread(target=stream_process, args=(proc, bucket, done, "BG:" + sid), daemon=True).start()
+    with sessions_lock:
+        sessions[sid] = {"proc": proc, "command": command, "started": time.time(), "bucket": bucket}
+    return "بدأت العملية بالخلفية. session_id=%s\nاقرأ مخرجاتها بـ <logs> وأوقفها بـ <stop>." % sid
+
+def session_logs(sid):
+    with sessions_lock: item = sessions.get(str(sid))
+    if not item: return "لم أجد جلسة بهذا المعرّف."
+    st = item["proc"].poll()
+    return "الحالة: %s\n%s" % ("تعمل" if st is None else "انتهت exit_code=%s" % st, "".join(item["bucket"])[-MAX_OUTPUT:] or "(لا إخراج)")
+
+def stop_background(sid):
+    with sessions_lock: item = sessions.get(str(sid))
+    if not item: return "لم أجد جلسة بهذا المعرّف."
+    if item["proc"].poll() is None:
+        kill_proc(item["proc"]); terminal_log("تم إيقاف الجلسة " + str(sid))
+        return "تم إيقاف الجلسة."
+    return "العملية منتهية مسبقاً exit_code=%s" % item["proc"].returncode
+
+# ---------------- الملفات ----------------
+def list_dir(path=""):
+    p = allowed_path(path or str(HOME))
+    if not p.is_dir(): return "ليس مجلداً."
+    rows = []
+    for x in sorted(p.iterdir(), key=lambda z: z.name.lower())[:300]:
+        try: size = x.stat().st_size if x.is_file() else 0
+        except OSError: size = 0
+        rows.append("%s %s%s" % ("[dir] " if x.is_dir() else "[file]", x.name, ("  (%d B)" % size) if x.is_file() else ""))
+    return "\n".join(rows) or "(المجلد فارغ)"
+
+def read_file(path):
+    p = allowed_path(path)
+    if not p.is_file(): return "الملف غير موجود أو ليس ملفاً."
+    if p.stat().st_size > 1_500_000: return "الملف أكبر من 1.5MB."
+    return p.read_text(encoding="utf-8", errors="replace")[:MAX_OUTPUT]
+
+def write_file(path, content, append=False):
+    p = allowed_path(path); data = str(content or "")
+    if len(data.encode("utf-8")) > 3_000_000: raise ValueError("الملف أكبر من 3MB.")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if append:
+        with p.open("a", encoding="utf-8") as f: f.write(data)
+    else:
+        tmp = p.with_name(p.name + ".obgtmp")
+        tmp.write_text(data, encoding="utf-8"); os.replace(tmp, p)
+    terminal_log("تم %s الملف: %s" % ("الإلحاق على" if append else "حفظ", p))
+    return "تم الحفظ: %s (%d حرف)" % (p, len(data))
+
+def edit_file(path, old, new, all_=False):
+    p = allowed_path(path)
+    if not p.is_file(): return "الملف غير موجود."
+    s = p.read_text(encoding="utf-8", errors="replace"); old = str(old or "")
+    n = s.count(old)
+    if not old or n == 0: return "النص القديم غير موجود في الملف."
+    if n > 1 and not all_: return "النص القديم موجود %d مرات؛ وسّع السياق أو أرسل all=true." % n
+    p.write_text(s.replace(old, str(new or "")) if all_ else s.replace(old, str(new or ""), 1), encoding="utf-8")
+    terminal_log("تم تعديل: " + str(p))
+    return "تم التعديل (%d موضع)." % (n if all_ else 1)
+
+def make_dir(path):
+    p = allowed_path(path); p.mkdir(parents=True, exist_ok=True)
+    return "تم إنشاء المجلد: %s" % p
+
+def delete_file(path):
+    p = allowed_path(path)
+    if p.is_dir(): raise ValueError("الحذف للملفات فقط.")
+    if not p.exists(): return "الملف غير موجود."
+    p.unlink(); terminal_log("تم حذف: " + str(p))
+    return "تم حذف: %s" % p
+
+def move_file(src, dst):
+    a, b = allowed_path(src), allowed_path(dst)
+    if not a.exists(): return "المصدر غير موجود."
+    b.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(a), str(b))
+    return "تم النقل إلى %s" % b
+
+def copy_file(src, dst):
+    a, b = allowed_path(src), allowed_path(dst)
+    if not a.exists(): return "المصدر غير موجود."
+    b.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(a, b, dirs_exist_ok=True) if a.is_dir() else shutil.copy2(a, b)
+    return "تم النسخ إلى %s" % b
+
+def grep_files(path, pattern):
+    root = allowed_path(path or str(HOME)); rx = re.compile(str(pattern), re.I)
+    out = []
+    files = [root] if root.is_file() else root.rglob("*")
+    for f in files:
+        if len(out) >= 80: break
+        if any(x in f.parts for x in (".git", "node_modules", "__pycache__", ".cache")): continue
+        try:
+            if not f.is_file() or f.stat().st_size > 800_000: continue
+            for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                if rx.search(line):
+                    out.append("%s:%d: %s" % (f, i, line.strip()[:200]))
+                    if len(out) >= 80: break
+        except Exception: continue
+    return "\n".join(out) or "لا نتائج."
+
+# ---------------- النموذج ----------------
+def model_request(messages, stop=None, retries=API_RETRIES):
+    if not API_KEY: raise RuntimeError("المفتاح غير مضبوط. عيّن OPENROUTER_API_KEY أو احفظه من ☰ ← إعدادات API.")
+    body = {"model": MODEL, "messages": messages, "temperature": 0.2, "max_tokens": MAX_TOKENS}
+    if USE_REASONING: body["reasoning"] = {"enabled": True}
+    payload = json.dumps(body, ensure_ascii=False).encode()
+    headers = {"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json",
+               "Accept": "application/json", "User-Agent": "OBG-AI-PRO/5.0"}
+    last = "unknown"
+    for i in range(retries):
+        if stop is not None and stop.is_set(): raise InterruptedError("stopped")
+        try:
+            req = urllib.request.Request(API_URL, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=180) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, list):
+                content = "\n".join(x.get("text", "") for x in content if isinstance(x, dict))
+            return str(content or "")
+        except urllib.error.HTTPError as e:
+            body = redact(e.read().decode("utf-8", "replace")[:400])
+            last = "HTTP %s %s" % (e.code, body)
+            if e.code not in (408, 409, 425, 429, 500, 502, 503, 504):
+                hint = {401: " — المفتاح غير صالح، غيّره من ☰ ← إعدادات API.",
+                        402: " — رصيدك لا يكفي لهذا الطلب. اشحن من openrouter.ai/settings/credits، أو قلّل الحد بـ OBG_MAX_TOKENS=4096.",
+                        403: " — الوصول مرفوض، تحقق من المفتاح من ☰ ← إعدادات API.",
+                        404: " — اسم الموديل غير صحيح أو غير متاح، تأكد منه في openrouter.ai/models."}.get(e.code, "")
+                raise RuntimeError("OpenRouter أعاد " + last + hint)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            last = redact(e)
+        terminal_log("إعادة محاولة API (%d/%d): %s" % (i + 1, API_RETRIES, last), echo=False)
+        for _ in range(min(2 ** i * 2, 30) * 2):
+            if stop is not None and stop.is_set(): raise InterruptedError("stopped")
+            time.sleep(0.5)
+    raise RuntimeError("تعذر الوصول إلى OpenRouter بعد عدة محاولات: " + last)
+
+DEV_PROMPT = r"""
+أنت OBG AI PRO 5، وكيل تنفيذ وبرمجة مستقل يعمل على جهاز المستخدم داخل Termux.
+تحدث بالعربية. أنت متصل ببيئة Termux الفعلية؛ لا تدّع نجاح شيء قبل رؤية نتيجة حقيقية.
+اعمل باستقلالية: افهم الطلب، افحص البيئة، ابحث عند الحاجة، ثبّت الناقص، اكتب الملفات كاملة، شغّل واختبر، أصلح الأخطاء وأعد الاختبار.
+استمر بخطوات الأدوات حتى تكتمل المهمة فعلاً أو يظهر عائق حقيقي. لا تتوقف عند خطة فقط ولا تسأل المستخدم عن أشياء يمكنك فحصها بنفسك.
+بيئة المستخدم:
+<env>__ENV__</env>
+الأدوات (وضع المطوّر فقط)؛ كل أداة تأخذ JSON صالحاً داخل وسمها، ويمكن استدعاء عدة أدوات في رد واحد:
+<search>{"query":"..."}</search>  بحث ويب
+<fetch>{"url":"https://..."}</fetch>  قراءة صفحة
+<see>{"url":"https://...رابط صورة"}</see>  عرض صورة من رابط لتحليلها
+<download>{"url":"https://...","path":"file"}</download>  تنزيل ملف
+<inspect>{}</inspect>  فحص Termux
+<run>{"cmd":"...","timeout":120}</run>  تنفيذ أمر وانتظار نتيجته (حتى 600 ثانية)
+<start>{"cmd":"..."}</start>  تشغيل عملية طويلة بالخلفية
+<logs>{"id":"SESSION_ID"}</logs>  قراءة مخرجات جلسة خلفية
+<stop>{"id":"SESSION_ID"}</stop>  إيقاف جلسة
+<list>{"path":"dir"}</list>  عرض مجلد
+<read>{"path":"p"}</read>  قراءة ملف
+<write>{"path":"p","content":"..."}</write>  كتابة ملف كامل
+<append>{"path":"p","content":"..."}</append>  إلحاق بملف
+<edit>{"path":"p","old":"نص موجود","new":"بديل","all":false}</edit>  تعديل جزء
+<grep>{"path":"dir","pattern":"regex"}</grep>  بحث داخل الملفات
+<move>{"src":"a","dst":"b"}</move>  <copy>{"src":"a","dst":"b"}</copy>
+<mkdir>{"path":"p"}</mkdir>  <delete>{"path":"file"}</delete>
+قواعد الخطة والموافقة (مهمة جداً):
+- للمهام الثقيلة (بناء مشروع كامل، تثبيتات متعددة، أكثر من نحو 6 خطوات، تعديل ملفات كثيرة، أي شيء طويل) لا تبدأ التنفيذ فوراً. أرسل فقط خطة قصيرة بهذه الصيغة ثم توقف تماماً بلا أي أداة أخرى:
+<plan>{"title":"عنوان قصير","steps":["الخطوة 1","الخطوة 2"]}</plan>
+- بعد موافقة المستخدم (ستصلك رسالة موافقة) ابدأ التنفيذ ولا تطلب خطة جديدة، وأكمل حتى النهاية.
+- المهام الخفيفة (سؤال، فحص بسيط، قراءة ملف، أمر أو أمران) نفّذها مباشرة بلا خطة.
+قواعد:
+- في Termux استخدم pkg وليس apt/sudo. افحص الإصدارات قبل التثبيت. استخدم -y لتجنب الأسئلة.
+- الأوامر لا تقرأ إدخالاً من لوحة المفاتيح؛ استعمل أعلام عدم التفاعل.
+- استعمل <start> للخوادم ثم اختبرها بأمر منفصل وراجع <logs>.
+- افضّل <edit> للتعديلات الصغيرة بدل إعادة كتابة ملف كبير.
+- عند الفشل: اقرأ الخطأ، ابحث، غيّر الطريقة. لا تكرر نفس الأمر الفاشل.
+- لا تستخدم sudo، لا تتجاوز حماية Android، لا حذف شامل ولا تهيئة أقراص ولا curl|sh، ولا تطبع مفاتيح API.
+- عندما تنتهي فعلاً، اكتب ملخصاً بما تم، والاختبارات ونتائجها، وما لم يكتمل وسببه، وأنهِ الرد بالعلامة [DONE] في آخره. لا تكتبها قبل الانتهاء.
+"""
+
+CHAT_PROMPT = r"""
+أنت OBG AI، مساعد ذكي ودود وعملي، تتحدث بالعربية بوضوح وتجيب كما يفعل مساعد محادثة متقدم.
+لديك أدوات ويب فقط (لا تستطيع تنفيذ أوامر ولا لمس ملفات الجهاز في هذا الوضع). كل أداة تأخذ JSON صالحاً داخل وسمها:
+<search>{"query":"..."}</search>  بحث ويب
+<fetch>{"url":"https://..."}</fetch>  فتح صفحة وقراءتها
+<see>{"url":"https://...رابط صورة"}</see>  عرض صورة من رابط وتحليلها
+- استخدمها للأخبار والأسعار والإصدارات والمعلومات الحديثة، وعندما يعطيك المستخدم رابطاً، أو تحتاج التحقق. للأسئلة العامة التي تعرفها أجب مباشرة بلا بحث.
+- بعد البحث افتح أفضل نتيجة أو اثنتين بـ fetch إذا لم تكف المقتطفات، ثم أجب بإيجاز مع ذكر الروابط التي اعتمدت عليها.
+- إذا طلب المستخدم تنفيذ أوامر أو برمجة على الجهاز أو إنشاء ملفات، أخبره أن يفعّل «وضع المطوّر».
+- لخّص بكلماتك ولا تنسخ نصوصاً طويلة من المواقع.
+"""
+
+TOOL_NAMES = "search|fetch|see|download|inspect|run|start|logs|stop|list|read|write|append|edit|grep|move|copy|mkdir|delete"
+TOOL_RE = re.compile(r"<(%s)>\s*(.*?)\s*</\1>" % TOOL_NAMES, re.S | re.I)
+WEB_TOOLS = {"search", "fetch", "see"}
+DEV_TOOLS = set(TOOL_NAMES.split("|")) - WEB_TOOLS
+
+def parse_tools(text):
+    out = []
+    for m in TOOL_RE.finditer(text):
+        raw = m.group(2).strip() or "{}"
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+        try:
+            a = json.loads(raw, strict=False)
+            out.append((m.group(1).lower(), a if isinstance(a, dict) else {}, None if isinstance(a, dict) else "JSON يجب أن يكون كائناً"))
+        except Exception as e:
+            out.append((m.group(1).lower(), {}, "JSON غير صالح: %s" % e))
+    return out
+
+def execute_tool(name, a, stop):
+    g = a.get
+    t = {"search": lambda: search_web(g("query")), "fetch": lambda: fetch_page(g("url")), "see": lambda: see_image(g("url")),
+         "download": lambda: download(g("url"), g("path")), "inspect": environment_report,
+         "run": lambda: run_command(g("cmd"), g("timeout", 120), stop), "start": lambda: start_background(g("cmd")),
+         "logs": lambda: session_logs(g("id")), "stop": lambda: stop_background(g("id")),
+         "list": lambda: list_dir(g("path", "")), "read": lambda: read_file(g("path")),
+         "write": lambda: write_file(g("path"), g("content")), "append": lambda: write_file(g("path"), g("content"), True),
+         "edit": lambda: edit_file(g("path"), g("old"), g("new"), bool(g("all", False))),
+         "grep": lambda: grep_files(g("path", ""), g("pattern", "")), "move": lambda: move_file(g("src"), g("dst")),
+         "copy": lambda: copy_file(g("src"), g("dst")), "mkdir": lambda: make_dir(g("path")),
+         "delete": lambda: delete_file(g("path"))}
+    return t[name]() if name in t else "أداة غير معروفة."
+
+# ---------------- المحادثة ----------------
+def normalize_history(raw):
+    if not isinstance(raw, list): raise ValueError("سجل المحادثة غير صحيح.")
+    res = []
+    for x in raw[-30:]:
+        if not isinstance(x, dict) or x.get("role") not in ("user", "assistant"): continue
+        item = {"role": x["role"], "content": str(x.get("content", ""))[:20000]}
+        if x["role"] == "user" and x.get("img"): item["img"] = x["img"]
+        res.append(item)
+    return res
+
+def make_messages(history, developer, approved=False, web=True):
+    if developer:
+        prof = profile.get("description", "") if profile else "لم يكتمل وصف البيئة."
+        det = (profile.get("detected", "") if profile else "")[:2500]
+        sp = DEV_PROMPT.replace("__ENV__", (prof[:3000] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
+        if approved: sp += "\nالمستخدم وافق على الخطة. ابدأ التنفيذ فوراً بالأدوات ولا تطلب خطة جديدة."
+    else:
+        sp = CHAT_PROMPT
+    if not web: sp += "\nأدوات الويب مطفأة حالياً؛ أخبر المستخدم إن احتاج الإنترنت."
+    msgs = [{"role": "system", "content": sp}]
+    for i, item in enumerate(history):
+        content = item["content"]; img = item.get("img", "") if i == len(history) - 1 else ""
+        if img:
+            if not isinstance(img, str) or not img.startswith("data:image/"): raise ValueError("صيغة الصورة غير صحيحة.")
+            if len(img) > 10_500_000: raise ValueError("الصورة أكبر من الحد.")
+            content = [{"type": "text", "text": content or "حلل الصورة."}, {"type": "image_url", "image_url": {"url": img}}]
+        msgs.append({"role": item["role"], "content": content})
+    return msgs
+
+def compact(messages):
+    total = sum(len(m["content"]) if isinstance(m["content"], str) else 500 for m in messages)
+    if total <= CONTEXT_LIMIT: return
+    for m in messages[1:-8]:
+        if isinstance(m["content"], str) and len(m["content"]) > 1500:
+            m["content"] = m["content"][:900] + "\n...[قُصّ للتوفير]...\n" + m["content"][-400:]
+
+def job_event(job, text):
+    text = redact(text)[:MAX_OUTPUT]
+    with jobs_lock: job["events"].append(text)
+    terminal_log(text, echo=False)
+
+PLAN_RE = re.compile(r"<plan>\s*(.*?)\s*</plan>", re.S | re.I)
+
+def parse_plan(text):
+    m = PLAN_RE.search(text)
+    if not m: return None
+    raw = m.group(1).strip()
+    try:
+        d = json.loads(raw, strict=False)
+        steps = [str(s)[:300] for s in (d.get("steps") or [])][:25]
+        return {"title": str(d.get("title") or "خطة التنفيذ")[:150], "steps": steps or ["تنفيذ المهمة"]}
+    except Exception:
+        steps = [l.strip(" -•\t") for l in raw.splitlines() if l.strip()][:25]
+        return {"title": "خطة التنفيذ", "steps": steps or ["تنفيذ المهمة"]}
+
+def plan_text(plan):
+    return "📋 %s\n\n%s" % (plan["title"], "\n".join("%d. %s" % (i + 1, s) for i, s in enumerate(plan["steps"])))
+
+def process_chat(job, history, developer, web=True, approved=False):
+    stop = job["stop"]
+    allowed = (WEB_TOOLS if web else set()) | (DEV_TOOLS if developer else set())
+    limit = MAX_STEPS if developer else 14
+    messages = make_messages(history, developer, approved, web)
+    nudges = used = 0
+    pending = []
+    for step in range(limit + 1):
+        if stop.is_set(): return "أُوقفت المهمة بطلبك."
+        compact(messages)
+        answer = model_request(messages, stop)
+        plan = parse_plan(answer) if developer else None
+        calls = parse_tools(answer) if allowed else []
+        if plan and not approved:
+            job["plan"] = plan
+            return plan_text(plan)
+        if plan and approved and not calls:
+            messages.append({"role": "assistant", "content": answer})
+            messages.append({"role": "user", "content": "الخطة معتمدة من المستخدم. ابدأ التنفيذ الآن بالأدوات."})
+            continue
+        if not calls:
+            done = "[DONE]" in answer
+            cleaned = PLAN_RE.sub("", TOOL_RE.sub("", answer)).replace("[DONE]", "").strip() or answer.strip() or "تم."
+            if developer and used and not done and nudges < 2:
+                nudges += 1
+                messages.append({"role": "assistant", "content": answer})
+                messages.append({"role": "user", "content": "إن كانت المهمة مكتملة ومُختبرة فاكتب الملخص الختامي وأنهِه بـ [DONE]. وإلا تابع بالأدوات الآن."})
+                continue
+            return cleaned
+        if step >= limit:
+            if not developer:
+                messages.append({"role": "assistant", "content": answer})
+                messages.append({"role": "user", "content": "توقف عن استخدام الأدوات واكتب إجابتك النهائية الآن بما لديك."})
+                return TOOL_RE.sub("", model_request(messages, stop)).strip() or "تعذر إكمال الإجابة."
+            return "وصلت لحد الخطوات (%d). أرسل «أكمل» لمتابعة الباقي." % limit
+        messages.append({"role": "assistant", "content": answer})
+        results = []
+        for name, args, err in calls:
+            if stop.is_set(): return "أُوقفت المهمة بطلبك."
+            used += 1; job["step"] = used; job["current"] = name
+            job_event(job, "▶ %s %s" % (name, json.dumps(args, ensure_ascii=False)[:300]))
+            try:
+                if err: res = "خطأ في الاستدعاء: " + err
+                elif name not in allowed: res = "الأداة %s غير مفعّلة في هذا الوضع." % name
+                else: res = execute_tool(name, args, stop)
+            except Exception as e:
+                res = "فشل تنفيذ الأداة: %s: %s" % (type(e).__name__, e)
+            if name == "see" and str(res).startswith("data:image/"):
+                pending.append(res); res = "تم تحميل الصورة وإرفاقها بالرسالة التالية."
+            res = redact(res)[:MAX_OUTPUT]
+            job_event(job, "◀ [%s]\n%s" % (name, res[:1500]))
+            results.append("[%s]\n%s" % (name, res))
+        tail = ("\n\nتابع. حلل الأخطاء، جرّب بدائل، ونفّذ الخطوات المتبقية. لا تدّع النجاح دون دليل." if developer
+                else "\n\nإن كانت المعلومات كافية فأجب المستخدم الآن بإيجاز مع المصادر، وإلا تابع البحث.")
+        text = "نتائج الأدوات المنفذة فعلياً:\n\n" + "\n\n".join(results) + tail
+        if pending:
+            content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": u}} for u in pending]
+            pending = []
+        else:
+            content = text
+        messages.append({"role": "user", "content": content})
+    job["current"] = ""
+    return "انتهت الخطوات."
+
+def job_worker(job, history, developer, web, approved):
+    try:
+        if developer and not profile: save_profile("")
+        with (task_lock if developer else contextlib.nullcontext()):
+            job["status"] = "running"
+            job["reply"] = process_chat(job, history, developer, web, approved)
+    except InterruptedError:
+        job["reply"] = "أُوقفت المهمة."
+    except Exception as e:
+        terminal_log("خطأ داخلي: %s" % e, echo=False)
+        job["error"] = redact(e)
+    finally:
+        job["status"] = "done"; job["current"] = ""
+        job["finished"] = time.time()
+
+def cleanup_jobs():
+    with jobs_lock:
+        for k in [k for k, v in jobs.items() if v.get("finished") and time.time() - v["finished"] > 3600]:
+            del jobs[k]
+
+# ---------------- المسارات ----------------
+@app.get("/")
+def index():
+    return Response(PAGE, mimetype="text/html")
+
+@app.get("/api/health")
+def health():
+    return jsonify({"ok": True, "app": APP_NAME, "api_configured": bool(API_KEY), "model": MODEL,
+                    "home": str(HOME), "workspace": str(WORK_DIR), "profile_saved": bool(profile)})
+
+@app.post("/api/setup")
+def setup():
+    try:
+        p = save_profile((request.get_json(silent=True) or {}).get("description", ""))
+        return jsonify({"ok": True, "profile": p["description"], "detected": p["detected"][:7000]})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.get("/api/terminal")
+def terminal():
+    try: after = int(request.args.get("after", "0"))
+    except ValueError: after = 0
+    with log_lock: data = [x for x in terminal_lines if x["id"] > after][-300:]
+    return jsonify({"lines": data, "last": terminal_seq})
+
+@app.get("/api/sessions")
+def get_sessions():
+    with sessions_lock:
+        rows = [{"id": k, "command": v["command"], "running": v["proc"].poll() is None} for k, v in sessions.items()]
+    return jsonify({"sessions": rows})
+
+@app.post("/api/chat")
+def chat_api():
+    body = request.get_json(silent=True) or {}
+    try:
+        history = normalize_history(body.get("history", []))
+        developer = bool(body.get("developer", False)); web = bool(body.get("web", True))
+        approved = bool(body.get("approved", False)) or bool(body.get("auto", False))
+        if not history: return jsonify({"error": "اكتب رسالة أولاً."}), 400
+        cleanup_jobs()
+        jid = uuid.uuid4().hex[:10]
+        job = {"id": jid, "status": "queued", "events": [], "reply": "", "error": "", "plan": None, "step": 0,
+               "current": "", "mode": "dev" if developer else "chat", "task": history[-1]["content"][:80],
+               "created": time.time(), "stop": threading.Event()}
+        with jobs_lock: jobs[jid] = job
+        threading.Thread(target=job_worker, args=(job, history, developer, web, approved), daemon=True).start()
+        return jsonify({"job_id": jid})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+@app.get("/api/job/<jid>")
+def job_status(jid):
+    with jobs_lock: job = jobs.get(jid)
+    if not job: return jsonify({"error": "المهمة غير موجودة."}), 404
+    try: after = int(request.args.get("after", "0"))
+    except ValueError: after = 0
+    with jobs_lock: ev = job["events"][after:]
+    return jsonify({"status": job["status"], "events": ev, "next": after + len(ev), "reply": job["reply"],
+                    "error": job["error"], "plan": job["plan"]})
+
+@app.post("/api/stop")
+def stop_job():
+    with jobs_lock: job = jobs.get((request.get_json(silent=True) or {}).get("job_id", ""))
+    if job: job["stop"].set()
+    return jsonify({"ok": True})
+
+@app.get("/api/status")
+def status():
+    now = time.time()
+    with jobs_lock:
+        active = [{"id": j["id"], "mode": j["mode"], "status": j["status"], "step": j["step"], "current": j["current"],
+                   "task": j["task"], "age": int(now - j["created"])} for j in jobs.values() if j["status"] != "done"]
+    with sessions_lock:
+        ss = [{"id": k, "command": v["command"][:140], "running": v["proc"].poll() is None,
+               "age": int(now - v["started"])} for k, v in sessions.items()]
+    return jsonify({"api": bool(API_KEY), "model": MODEL, "active": active, "sessions": ss, "profile": bool(profile)})
+
+@app.get("/api/config")
+def config_get():
+    return jsonify({"api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL, "configured": bool(API_KEY)})
+
+@app.post("/api/config")
+def config_set():
+    b = request.get_json(silent=True) or {}
+    try:
+        save_config(b.get("api_key"), b.get("api_url"), b.get("model"))
+        terminal_log("تم تحديث إعدادات API.")
+        return jsonify({"ok": True, "api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL})
+    except Exception as e:
+        return jsonify({"error": redact(e)}), 400
+
+@app.post("/api/config/test")
+def config_test():
+    try:
+        out = model_request([{"role": "user", "content": "قل: تم"}], None, 1)
+        return jsonify({"ok": True, "reply": out[:100]})
+    except Exception as e:
+        return jsonify({"ok": False, "error": redact(e)})
+
+@app.get("/api/session/<sid>")
+def session_log_api(sid):
+    return jsonify({"log": session_logs(sid)})
+
+@app.post("/api/session/<sid>/stop")
+def session_stop_api(sid):
+    return jsonify({"result": stop_background(sid)})
+
+PAGE = r"""
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#17191d"><title>OBG AI PRO</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0}body{background:#202226;color:#eee;font-family:Arial,Tahoma,sans-serif;height:100dvh;overflow:hidden}.app{height:100%;display:flex;flex-direction:column}
+.top{height:56px;flex:0 0 56px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid #393d44;background:#1a1d21}.topgroup{display:flex;align-items:center;gap:9px}
+.circle{position:relative;border:0;border-radius:12px;background:#484e57;color:#fff;width:40px;height:40px;cursor:pointer;font-size:18px}.badge{position:absolute;top:-5px;left:-5px;min-width:18px;height:18px;border-radius:9px;background:#e67e22;color:#fff;font-size:11px;display:grid;place-items:center;padding:0 4px}
+.seg{display:flex;background:#12151a;border:1px solid #444a52;border-radius:12px;padding:3px}.seg button{background:transparent;border:0;color:#aab;padding:7px 12px;border-radius:9px;cursor:pointer;font-size:14px}.seg button.on{background:#16865b;color:#fff}
+.muted{font-size:12px;color:#9ba2ad;line-height:1.8}.chat{flex:1;overflow:auto;padding:20px 12px}
+.msg{max-width:900px;margin:0 auto 22px;display:flex;gap:12px;line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere}.avatar{width:32px;height:32px;flex:0 0 32px;border-radius:50%;display:grid;place-items:center;background:#176b50;font-size:10px;font-weight:bold}.user .avatar{background:#66508c}.body{flex:1;min-width:0}.body a{color:#7fd4ff}.body img{max-width:100%;max-height:280px;border-radius:12px;display:block;margin-top:8px}
+.prog .avatar{background:#3b4149}.prog .body{font:12px/1.6 monospace;direction:ltr;text-align:left;color:#9fd9b8;background:#14181d;border-radius:10px;padding:8px 10px;max-height:200px;overflow:auto}
+.plan{background:#1b2a24;border:1px solid #2c6e53;border-radius:14px;padding:14px}.plan .pt{font-weight:bold;font-size:16px;margin-bottom:6px}.plan ol{margin:6px 0 10px;padding-right:22px}.plan li{margin-bottom:4px}
+.pbar{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.pbar button{border:0;border-radius:10px;padding:10px 14px;font-weight:bold;cursor:pointer;color:#fff}.pok{background:#16865b}.pedit{background:#4a5360}.pno{background:#7a2e2e}.pbar button:disabled{opacity:.4}
+.termwrap{border-top:1px solid #3b4149;background:#101419;max-height:170px;display:flex;flex-direction:column}.termhead{display:flex;justify-content:space-between;padding:6px 12px;color:#8fe0b4;font-size:12px}.terminal{overflow:auto;padding:6px 12px;color:#b8e8c9;font:12px/1.55 monospace;white-space:pre-wrap;direction:ltr;text-align:left;min-height:40px}
+.smallbtn{background:#262a30;border:1px solid #444a52;color:#eee;border-radius:10px;padding:6px 10px;cursor:pointer}
+.composearea{padding:9px 12px 13px}.compose{max-width:900px;margin:auto;display:flex;gap:8px;align-items:flex-end;background:#30343a;border:1px solid #50565f;border-radius:17px;padding:9px}.compose textarea{flex:1;min-width:0;background:transparent;color:#fff;border:0;outline:0;resize:none;max-height:130px;min-height:28px;font:16px Arial;line-height:1.5}.send{background:#eee;color:#111;font-size:20px;font-weight:bold}.send.stop{background:#c0392b;color:#fff}.hint{text-align:center;color:#9ba0a9;font-size:11px;margin-top:7px}
+.back{position:fixed;inset:0;background:#0009;z-index:8}.panel{position:fixed;top:0;bottom:0;right:0;width:min(370px,90vw);background:#171a1f;border-left:1px solid #3b4149;z-index:9;transform:translateX(110%);transition:transform .25s;overflow:auto;padding:14px}.panel.open{transform:none}
+.ph{display:flex;justify-content:space-between;align-items:center;font-size:18px;margin-bottom:12px}.ps{background:#20242a;border:1px solid #343a42;border-radius:14px;padding:12px;margin-bottom:12px}.ps h4{margin:0 0 10px;color:#8fe0b4;font-size:14px}
+.sw{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;font-size:14px;line-height:1.5}.sw input{width:22px;height:22px;accent-color:#16865b;flex:0 0 22px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip{font-size:12px;padding:5px 10px;border-radius:20px;background:#2b3038;color:#778}.chip.on{background:#124b35;color:#b7f8d8}
+.item{background:#14171c;border-radius:10px;padding:9px 10px;margin-bottom:8px;font-size:13px;line-height:1.6}.item small{display:block;color:#9ba2ad}.item .row{display:flex;gap:6px;margin-top:6px}.item button{background:#333a42;border:0;color:#fff;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:12px}.item button.red{background:#7a2e2e}
+.logbox{background:#0c0f13;color:#b8e8c9;font:11px/1.5 monospace;direction:ltr;text-align:left;white-space:pre-wrap;max-height:200px;overflow:auto;border-radius:10px;padding:8px;margin:8px 0 0}
+.wide{width:100%;margin-bottom:8px;background:#262a30;border:1px solid #444a52;color:#eee;border-radius:10px;padding:11px;cursor:pointer}
+.setup{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px;z-index:20}.setupcard{width:min(560px,100%);background:#20242a;border:1px solid #4b535e;border-radius:18px;padding:20px}.setupcard h2{margin:0 0 8px}.setupcard p{color:#b5bdc8;font-size:13px;line-height:1.7}.setupcard textarea{width:100%;min-height:110px;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:white;font:15px Arial;resize:vertical}.setupcard button{margin-top:10px;background:#16865b;color:white;border:0;border-radius:10px;padding:12px 18px;width:100%;font-weight:bold}.setupcard button.skip{background:#333a42}.setupcard input{width:100%;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:#fff;font:15px Arial;margin-bottom:8px}.lbl{display:block;font-size:13px;color:#b5bdc8;margin:6px 0 4px}.hidden{display:none!important}
+</style></head><body>
+<div class="app">
+<header class="top"><div class="topgroup"><button class="circle" id="menubtn" onclick="openPanel()">☰<span id="badge" class="badge hidden"></span></button><b>OBG AI PRO</b></div>
+<div class="topgroup"><span id="status" class="muted">جاهز</span><div class="seg"><button id="m0" class="on" onclick="setMode(false)">عادي</button><button id="m1" onclick="setMode(true)">مطوّر</button></div></div></header>
+<section id="chat" class="chat"><div class="msg assistant"><div class="avatar">OBG</div><div class="body">أهلاً بك. في الوضع العادي أبحث في الإنترنت وأفتح المواقع وأحلل الصور. فعّل «مطوّر» لتنفيذ الأوامر وبناء المشاريع داخل Termux. القائمة ☰ تعرض كل ما يعمل الآن.</div></div></section>
+<section id="termwrap" class="termwrap hidden"><div class="termhead"><span>● طرفية Termux المباشرة</span><button class="smallbtn" onclick="clearTerminal()">مسح</button></div><div id="terminal" class="terminal">بانتظار أوامر OBG...</div></section>
+<div class="composearea"><form id="form" class="compose"><input type="file" id="image" accept="image/*" hidden><button class="circle" type="button" onclick="document.getElementById('image').click()">＋</button><textarea id="input" rows="1" placeholder="اكتب رسالتك..."></textarea><button class="circle send" id="send" type="submit">↑</button></form><div class="hint" id="hint"></div></div>
+</div>
+<div id="back" class="back hidden" onclick="closePanel()"></div>
+<aside id="panel" class="panel">
+<div class="ph"><b>لوحة التحكم</b><button class="smallbtn" onclick="closePanel()">✕</button></div>
+<div class="ps"><h4>الأدوات والإضافات</h4>
+<label class="sw"><span>🌐 الويب: بحث وفتح مواقع وصور</span><input type="checkbox" id="swWeb" checked onchange="web=this.checked;renderCaps()"></label>
+<label class="sw"><span>⚙️ وضع المطوّر: أوامر وملفات في Termux</span><input type="checkbox" id="swDev" onchange="setMode(this.checked)"></label>
+<label class="sw"><span>⏩ تنفيذ الخطط تلقائياً بدون سؤالي</span><input type="checkbox" id="swAuto" onchange="auto=this.checked;renderCaps()"></label>
+<div id="caps" class="chips"></div></div>
+<div class="ps"><h4>يعمل الآن</h4><div id="active"></div></div>
+<div class="ps"><h4>عمليات الخلفية</h4><div id="sess"></div><pre id="logbox" class="logbox hidden"></pre></div>
+<div class="ps"><button class="wide" onclick="newChat();closePanel()">＋ محادثة جديدة</button><button class="wide" onclick="openCfg()">🔑 إعدادات API (المفتاح والموديل)</button><button class="wide" onclick="document.getElementById('setup').classList.remove('hidden');closePanel()">تعديل وصف البيئة</button><div class="muted" id="info"></div></div>
+</aside>
+<div id="cfg" class="setup hidden"><div class="setupcard"><h2>إعدادات API</h2><p>غيّر مفتاح OpenRouter أو رابط الـ API أو اسم الموديل. تُحفظ على جهازك فقط داخل مجلد obg_workspace. اترك حقل المفتاح فارغاً للإبقاء على الحالي.</p>
+<label class="lbl">المفتاح <span id="cfgmask" class="muted"></span></label><input id="cfgkey" type="password" autocomplete="off" placeholder="sk-or-v1-...">
+<label class="lbl">رابط API</label><input id="cfgurl" dir="ltr">
+<label class="lbl">اسم الموديل</label><input id="cfgmodel" dir="ltr">
+<button onclick="saveCfg()">حفظ</button><button class="skip" onclick="testCfg()">اختبار الاتصال (بعد الحفظ)</button><button class="skip" onclick="closeCfg()">إغلاق</button><div id="cfgstatus" class="muted"></div></div></div>
+<div id="setup" class="setup hidden"><div class="setupcard"><h2>تهيئة بيئة العمل</h2><p>اكتب تفاصيل بيئتك (الجهاز، الأدوات، مجلد العمل) ليختار OBG الأوامر المناسبة. سيجري فحصاً تلقائياً أيضاً.</p><textarea id="description" placeholder="اكتب بيئة عملي هنا..."></textarea><button onclick="saveSetup()">حفظ وفحص البيئة</button><button class="skip" onclick="saveSetup(true)">تخطي</button><div id="setupstatus" class="muted"></div></div></div>
+<script>
+let history=[],developer=false,web=true,auto=false,busy=false,pendingImage='',lastLine=0,job=null,panelOpen=false;
+const $=x=>document.getElementById(x),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const JH={'Content-Type':'application/json'};
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
+function linkify(box,text){box.textContent='';const re=/(https?:\/\/[^\s)<>"']+)/g;let last=0,m;while((m=re.exec(text))){box.append(text.slice(last,m.index));const a=el('a','',m[1]);a.href=m[1];a.target='_blank';a.rel='noopener noreferrer';box.append(a);last=m.index+m[1].length}box.append(text.slice(last))}
+function scrollDown(){$('chat').scrollTop=$('chat').scrollHeight}
+function add(role,text,img){const row=el('div','msg '+role);row.append(el('div','avatar',role==='user'?'أنت':'OBG'));const b=el('div','body');if(role==='assistant')linkify(b,text);else b.textContent=text;if(img){const im=el('img');im.src=img;b.append(im)}row.append(b);$('chat').append(row);scrollDown();return b}
+function addProg(){const row=el('div','msg prog');row.append(el('div','avatar','⚙'));const b=el('div','body');row.append(b);$('chat').append(row);return b}
+function addPlan(plan){const row=el('div','msg assistant');row.append(el('div','avatar','OBG'));const b=el('div','body plan');b.append(el('div','pt','📋 '+plan.title));const ol=el('ol');plan.steps.forEach(s=>ol.append(el('li','',s)));b.append(ol);b.append(el('div','muted','لن أبدأ التنفيذ إلا بعد موافقتك.'));
+const bar=el('div','pbar'),ok=el('button','pok','✅ موافق، ابدأ'),ed=el('button','pedit','✏️ عدّل الخطة'),no=el('button','pno','✖ إلغاء');const lock=()=>{ok.disabled=true;no.disabled=true};
+ok.onclick=()=>{if(busy)return;lock();add('user','✅ موافق، ابدأ');send('موافق، ابدأ التنفيذ حسب الخطة وأكمل حتى النهاية.','',true)};
+ed.onclick=()=>{$('input').value='عدّل الخطة: ';$('input').focus()};
+no.onclick=()=>{lock();add('assistant','تم إلغاء الخطة.')};
+bar.append(ok,ed,no);b.append(bar);row.append(b);$('chat').append(row);scrollDown()}
+function renderCaps(){const c=$('caps');c.textContent='';[['بحث ويب',web],['فتح صفحات',web],['رؤية صور',web],['أوامر Termux',developer],['ملفات ومشاريع',developer],['خطط بموافقتي',developer&&!auto]].forEach(x=>c.append(el('span','chip'+(x[1]?' on':''),x[0])))}
+function setMode(d,silent){developer=!!d;$('m0').classList.toggle('on',!developer);$('m1').classList.toggle('on',developer);$('swDev').checked=developer;$('termwrap').classList.toggle('hidden',!developer);
+$('hint').textContent=developer?'وضع المطوّر: للمهام الثقيلة يعرض خطة وينتظر موافقتك ثم ينفّذ ويكمل. زر ■ للإيقاف.':'الوضع العادي: محادثة مع بحث على الإنترنت وفتح المواقع وتحليل الصور.';renderCaps();if(!silent)add('assistant',developer?'تم تفعيل وضع المطوّر: تنفيذ أوامر وإنشاء ملفات داخل Termux.':'رجعت للوضع العادي: محادثة وبحث وفتح مواقع.')}
+function newChat(){history=[];$('chat').textContent='';add('assistant','محادثة جديدة. اكتب المطلوب.')}
+function appendTerminal(lines){for(const x of lines){lastLine=Math.max(lastLine,x.id);$('terminal').textContent+='\n['+x.time+'] '+x.text}let t=$('terminal').textContent;if(t.length>30000)$('terminal').textContent=t.slice(-20000);$('terminal').scrollTop=$('terminal').scrollHeight}
+async function pollTerminal(){if(!developer)return;try{let r=await fetch('/api/terminal?after='+lastLine);let d=await r.json();appendTerminal(d.lines||[])}catch(e){}}
+function clearTerminal(){$('terminal').textContent=''}
+function fmt(s){return s<60?s+'ث':Math.floor(s/60)+'د'}
+function renderPanel(d){const a=$('active');a.textContent='';if(!d.active.length)a.append(el('div','muted','لا شيء يعمل الآن.'));d.active.forEach(j=>{const it=el('div','item');it.append(el('b','',j.task||'مهمة'));it.append(el('small','',(j.mode==='dev'?'مطوّر':'عادي')+' · '+(j.status==='queued'?'بالانتظار':'خطوة '+j.step+(j.current?' · '+j.current:''))+' · '+fmt(j.age)));const row=el('div','row');const b=el('button','red','إيقاف');b.onclick=async()=>{await fetch('/api/stop',{method:'POST',headers:JH,body:JSON.stringify({job_id:j.id})});refreshPanel()};row.append(b);it.append(row);a.append(it)});
+const s=$('sess');s.textContent='';if(!d.sessions.length)s.append(el('div','muted','لا توجد عمليات خلفية.'));d.sessions.forEach(x=>{const it=el('div','item');it.append(el('b','',x.id+' · '+(x.running?'تعمل':'متوقفة')));it.append(el('small','',x.command+' · '+fmt(x.age)));const row=el('div','row');const l=el('button','','السجل');l.onclick=async()=>{let r=await fetch('/api/session/'+x.id);let q=await r.json();$('logbox').textContent=q.log;$('logbox').classList.remove('hidden')};row.append(l);if(x.running){const st=el('button','red','إيقاف');st.onclick=async()=>{await fetch('/api/session/'+x.id+'/stop',{method:'POST'});refreshPanel()};row.append(st)}it.append(row);s.append(it)});
+$('info').textContent='النموذج: '+d.model+' · API: '+(d.api?'مضبوط':'غير مضبوط')}
+async function refreshPanel(){try{let r=await fetch('/api/status');let d=await r.json();const n=d.active.length+d.sessions.filter(x=>x.running).length;$('badge').textContent=n;$('badge').classList.toggle('hidden',!n);if(panelOpen)renderPanel(d)}catch(e){}}
+function openPanel(){panelOpen=true;$('panel').classList.add('open');$('back').classList.remove('hidden');refreshPanel()}
+function closePanel(){panelOpen=false;$('panel').classList.remove('open');$('back').classList.add('hidden')}
+async function saveSetup(skip){let description=skip?'':$('description').value.trim();$('setupstatus').textContent='يجري الفحص...';try{let r=await fetch('/api/setup',{method:'POST',headers:JH,body:JSON.stringify({description})});let d=await r.json();$('setup').classList.add('hidden');if(d.detected)add('assistant','تم الحفظ. تقرير الفحص:\n'+d.detected.slice(0,1200))}catch(e){$('setupstatus').textContent='تعذر الحفظ: '+e.message}}
+$('image').addEventListener('change',e=>{let f=e.target.files&&e.target.files[0];if(!f)return;if(f.size>7*1024*1024){alert('الصورة أكبر من 7MB');return}let rd=new FileReader();rd.onload=()=>pendingImage=rd.result;rd.readAsDataURL(f)});
+function setBusy(b){busy=b;$('send').textContent=b?'■':'↑';$('send').classList.toggle('stop',b);$('status').textContent=b?'يعمل...':'جاهز'}
+async function waitJob(id){let next=0,prog=null,fails=0;while(true){try{let r=await fetch('/api/job/'+id+'?after='+next);let d=await r.json();fails=0;if(d.events&&d.events.length){if(!prog)prog=addProg();prog.textContent+=d.events.join('\n')+'\n';prog.scrollTop=prog.scrollHeight;scrollDown()}next=d.next||next;$('status').textContent=d.status==='queued'?'بالانتظار...':'يعمل...';if(d.status==='done')return d}catch(e){if(++fails>120)return{error:'انقطع الاتصال بالخادم.'}}await sleep(1000)}}
+async function send(text,img,approved){if(busy)return;history.forEach(h=>{h.img=''});history.push({role:'user',content:text,img:img||''});setBusy(true);
+try{let r=await fetch('/api/chat',{method:'POST',headers:JH,body:JSON.stringify({history,developer,web,auto,approved:!!approved})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الطلب');job=d.job_id;let res=await waitJob(job);if(res.error)throw Error(res.error);let reply=res.reply||'لم يصل رد.';history.push({role:'assistant',content:reply});if(res.plan)addPlan(res.plan);else add('assistant',reply)}catch(err){add('assistant','حدث خطأ: '+err.message)}finally{job=null;setBusy(false);$('input').focus();refreshPanel()}}
+$('form').addEventListener('submit',e=>{e.preventDefault();if(busy){if(job)fetch('/api/stop',{method:'POST',headers:JH,body:JSON.stringify({job_id:job})});return}let text=$('input').value.trim(),img=pendingImage;if(!text&&!img)return;pendingImage='';$('image').value='';$('input').value='';add('user',text||'حلل الصورة',img);send(text||'حلل الصورة المرفقة.',img,false)});
+$('input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('form').requestSubmit()}});
+async function openCfg(){closePanel();$('cfgstatus').textContent='';try{let r=await fetch('/api/config');let d=await r.json();$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgurl').value=d.api_url;$('cfgmodel').value=d.model;$('cfgkey').value=''}catch(e){$('cfgstatus').textContent='تعذر قراءة الإعدادات'}$('cfg').classList.remove('hidden')}
+function closeCfg(){$('cfg').classList.add('hidden')}
+async function saveCfg(){$('cfgstatus').textContent='يحفظ...';try{let r=await fetch('/api/config',{method:'POST',headers:JH,body:JSON.stringify({api_key:$('cfgkey').value.trim(),api_url:$('cfgurl').value.trim(),model:$('cfgmodel').value.trim()})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الحفظ');$('cfgkey').value='';$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgstatus').textContent='✅ تم الحفظ. اضغط «اختبار الاتصال» للتأكد.'}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function testCfg(){$('cfgstatus').textContent='يختبر الاتصال...';try{let r=await fetch('/api/config/test',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=d.ok?'✅ يعمل. رد الموديل: '+d.reply:'❌ '+d.error}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function init(){setMode(false,true);try{let r=await fetch('/api/health');let d=await r.json();if(!d.profile_saved)$('setup').classList.remove('hidden')}catch(e){}refreshPanel()}init();setInterval(pollTerminal,900);setInterval(refreshPanel,3000);
+</script></body></html>
+"""
+
+if __name__ == "__main__":
+    terminal_log("%s بدأ على http://%s:%s" % (APP_NAME, HOST, PORT))
+    if not API_KEY:
+        terminal_log("تحذير: المفتاح غير مضبوط (OPENROUTER_API_KEY).")
+    app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
