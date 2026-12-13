@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OBG AI PRO (OpenRouter) - وضع عادي (بحث وفتح مواقع) + وضع مطوّر (خطة بموافقة + تنفيذ في Termux)
+# OBG AI PRO 6 - يعمل مع أي مزود (رابط + مفتاح + موديل) | وضع عادي (ويب) + وضع مطوّر | تحديث من GitHub
 import os, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
 import urllib.parse, urllib.request, urllib.error, html
 from pathlib import Path
@@ -7,11 +7,19 @@ from html.parser import HTMLParser
 from flask import Flask, request, jsonify, Response
 
 APP_NAME = "OBG AI PRO"
-API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-API_URL = os.environ.get("OPENROUTER_API_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
-MODEL = os.environ.get("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash").strip()
-MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "8192"))  # حد طول الرد؛ يمنع خطأ 402 بسبب الرصيد القليل
-USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # 1 = تفعيل reasoning (أبطأ وأغلى)
+def _env(*names, default=""):
+    for n in names:
+        v = os.environ.get(n, "").strip()
+        if v: return v
+    return default
+
+API_KEY = _env("OBG_API_KEY", "OPENROUTER_API_KEY", "DOLPHIN_API_KEY")
+API_URL = _env("OBG_API_URL", "OPENROUTER_API_URL", "DOLPHIN_API_URL")
+MODEL = _env("OBG_MODEL", "OPENROUTER_MODEL", "DOLPHIN_MODEL")
+MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "8192"))  # حد طول الرد
+TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.2"))
+REQ_TIMEOUT = int(os.environ.get("OBG_TIMEOUT", "90"))  # مهلة انتظار رد الموديل بالثواني
+USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # خاص ببعض المزودين مثل OpenRouter
 HOST = os.environ.get("OBG_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OBG_PORT", "5000"))
 HOME = Path.home().resolve()
@@ -19,35 +27,45 @@ WORK_DIR = Path(os.environ.get("OBG_WORK_DIR", str(HOME / "obg_workspace"))).exp
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = WORK_DIR / "obg_terminal.log"
 PROFILE_PATH = WORK_DIR / "environment_profile.json"
-CONFIG_PATH = WORK_DIR / "config_openrouter.json"
+CONFIG_PATH = WORK_DIR / "config_obg.json"
+LEGACY_CONFIG = WORK_DIR / "config_openrouter.json"
+APP_DIR = Path(__file__).resolve().parent
+VERSION = "6.0"
+UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_openrouter.py")
 
 def load_config():
-    global API_KEY, API_URL, MODEL
-    try:
-        if CONFIG_PATH.exists():
-            c = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            API_KEY = str(c.get("api_key") or API_KEY).strip()
-            API_URL = str(c.get("api_url") or API_URL).strip()
-            MODEL = str(c.get("model") or MODEL).strip()
-    except Exception:
-        pass
+    global API_KEY, API_URL, MODEL, UPDATE_URL
+    for p in (CONFIG_PATH, LEGACY_CONFIG):
+        try:
+            if p.exists():
+                c = json.loads(p.read_text(encoding="utf-8"))
+                API_KEY = str(c.get("api_key") or API_KEY).strip()
+                API_URL = str(c.get("api_url") or API_URL).strip()
+                MODEL = str(c.get("model") or MODEL).strip()
+                UPDATE_URL = str(c.get("update_url") or UPDATE_URL).strip()
+                return
+        except Exception:
+            continue
 
 def mask_key(k):
     k = str(k or "")
     if not k: return "غير مضبوط"
     return (k[:8] + "…" + k[-4:]) if len(k) > 16 else "••••••••"
 
-def save_config(key, url, model):
-    global API_KEY, API_URL, MODEL
-    key, url, model = str(key or "").strip(), str(url or "").strip(), str(model or "").strip()
-    if url and not url.startswith(("https://", "http://")): raise ValueError("رابط API يجب أن يبدأ بـ https://")
-    if key and (len(key) < 8 or re.search(r"\s", key)): raise ValueError("المفتاح غير صالح.")
+def save_config(key, url, model, update_url=""):
+    global API_KEY, API_URL, MODEL, UPDATE_URL
+    key, url, model, update_url = [str(x or "").strip() for x in (key, url, model, update_url)]
+    for label, u in (("رابط API", url), ("رابط التحديث", update_url)):
+        if u and not u.startswith(("https://", "http://")): raise ValueError(label + " يجب أن يبدأ بـ https://")
+    if key and re.search(r"\s", key): raise ValueError("المفتاح لا يجب أن يحوي مسافات.")
+    if model and re.search(r"\s", model): raise ValueError("اسم الموديل لا يجب أن يحوي مسافات.")
     if key: API_KEY = key
     if url: API_URL = url
     if model: MODEL = model
+    if update_url: UPDATE_URL = update_url
     fd = os.open(str(CONFIG_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"api_key": API_KEY, "api_url": API_URL, "model": MODEL}, f, ensure_ascii=False)
+        json.dump({"api_key": API_KEY, "api_url": API_URL, "model": MODEL, "update_url": UPDATE_URL}, f, ensure_ascii=False)
     try: os.chmod(str(CONFIG_PATH), 0o600)
     except OSError: pass
 
@@ -414,39 +432,54 @@ def grep_files(path, pattern):
 
 # ---------------- النموذج ----------------
 def model_request(messages, stop=None, retries=API_RETRIES):
-    if not API_KEY: raise RuntimeError("المفتاح غير مضبوط. عيّن OPENROUTER_API_KEY أو احفظه من ☰ ← إعدادات API.")
-    body = {"model": MODEL, "messages": messages, "temperature": 0.2, "max_tokens": MAX_TOKENS}
-    if USE_REASONING: body["reasoning"] = {"enabled": True}
-    payload = json.dumps(body, ensure_ascii=False).encode()
-    headers = {"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json",
-               "Accept": "application/json", "User-Agent": "OBG-AI-PRO/5.0"}
-    last = "unknown"
+    if not API_URL or not MODEL:
+        raise RuntimeError("اضبط رابط API واسم الموديل (والمفتاح) من ☰ ← إعدادات API.")
+    params = {"model": MODEL, "messages": messages, "temperature": TEMPERATURE, "max_tokens": MAX_TOKENS}
+    if USE_REASONING: params["reasoning"] = {"enabled": True}
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "OBG-AI-PRO/" + VERSION}
+    if API_KEY: headers["Authorization"] = "Bearer " + API_KEY
+    host = urllib.parse.urlparse(API_URL).hostname or "؟"
+    last, timeouts = "unknown", 0
     for i in range(retries):
         if stop is not None and stop.is_set(): raise InterruptedError("stopped")
         try:
+            payload = json.dumps(params, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(API_URL, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with urllib.request.urlopen(req, timeout=REQ_TIMEOUT) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
-            content = data["choices"][0]["message"]["content"]
+            content = data["choices"][0]["message"].get("content")
             if isinstance(content, list):
                 content = "\n".join(x.get("text", "") for x in content if isinstance(x, dict))
-            return str(content or "")
+            text = str(content or "")
+            if not text.strip():
+                raise RuntimeError("الموديل رجع رداً فارغاً (غالباً موديل تفكير استنفد الحد). جرّب موديلاً أخف أو زد OBG_MAX_TOKENS.")
+            return text
         except urllib.error.HTTPError as e:
-            body = redact(e.read().decode("utf-8", "replace")[:400])
-            last = "HTTP %s %s" % (e.code, body)
+            err = redact(e.read().decode("utf-8", "replace")[:500])
+            last = "HTTP %s %s" % (e.code, err)
+            if e.code == 400:
+                changed = False
+                for k in ("temperature", "max_tokens", "reasoning"):
+                    if k in err.lower() and k in params:
+                        del params[k]; changed = True
+                if changed: continue
             if e.code not in (408, 409, 425, 429, 500, 502, 503, 504):
-                hint = {401: " — المفتاح غير صالح، غيّره من ☰ ← إعدادات API.",
-                        402: " — رصيدك لا يكفي لهذا الطلب. اشحن من openrouter.ai/settings/credits، أو قلّل الحد بـ OBG_MAX_TOKENS=4096.",
-                        403: " — الوصول مرفوض، تحقق من المفتاح من ☰ ← إعدادات API.",
-                        404: " — اسم الموديل غير صحيح أو غير متاح، تأكد منه في openrouter.ai/models."}.get(e.code, "")
-                raise RuntimeError("OpenRouter أعاد " + last + hint)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+                hint = {401: " — المفتاح غير صالح أو ناقص، غيّره من ☰ ← إعدادات API.",
+                        402: " — الرصيد لا يكفي عند هذا المزود. اشحنه أو بدّل المزود/الموديل، أو قلّل الحد بـ OBG_MAX_TOKENS=4096.",
+                        403: " — الوصول مرفوض: اقرأ الرسالة أعلاه (قد يكون الموديل غير متاح في منطقتك أو المفتاح غلط).",
+                        404: " — الرابط أو اسم الموديل غير صحيح. استخدم «جلب الموديلات» في ☰ ← إعدادات API."}.get(e.code, "")
+                raise RuntimeError("المزود (%s) أعاد %s%s" % (host, last, hint))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
             last = redact(e)
-        terminal_log("إعادة محاولة API (%d/%d): %s" % (i + 1, API_RETRIES, last), echo=False)
+            if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+                timeouts += 1
+                if timeouts >= 2:
+                    raise RuntimeError("انتهت مهلة الموديل مرتين (%d ثانية). غالباً بطيء أو مزدحم أو اسمه غير متاح لمفتاحك، جرّب موديلاً أسرع." % REQ_TIMEOUT)
+        terminal_log("إعادة محاولة API (%d/%d): %s" % (i + 1, retries, last), echo=False)
         for _ in range(min(2 ** i * 2, 30) * 2):
             if stop is not None and stop.is_set(): raise InterruptedError("stopped")
             time.sleep(0.5)
-    raise RuntimeError("تعذر الوصول إلى OpenRouter بعد عدة محاولات: " + last)
+    raise RuntimeError("تعذر الوصول إلى المزود (%s) بعد عدة محاولات: %s" % (host, last))
 
 DEV_PROMPT = r"""
 أنت OBG AI PRO 5، وكيل تنفيذ وبرمجة مستقل يعمل على جهاز المستخدم داخل Termux.
@@ -681,7 +714,7 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return jsonify({"ok": True, "app": APP_NAME, "api_configured": bool(API_KEY), "model": MODEL,
+    return jsonify({"ok": True, "app": APP_NAME, "api_configured": bool(API_URL and MODEL), "version": VERSION, "model": MODEL,
                     "home": str(HOME), "workspace": str(WORK_DIR), "profile_saved": bool(profile)})
 
 @app.post("/api/setup")
@@ -749,29 +782,138 @@ def status():
     with sessions_lock:
         ss = [{"id": k, "command": v["command"][:140], "running": v["proc"].poll() is None,
                "age": int(now - v["started"])} for k, v in sessions.items()]
-    return jsonify({"api": bool(API_KEY), "model": MODEL, "active": active, "sessions": ss, "profile": bool(profile)})
+    return jsonify({"api": bool(API_URL and MODEL), "model": MODEL, "active": active, "sessions": ss, "profile": bool(profile)})
+
+def http_get_text(url, headers=None, timeout=20, limit=3_000_000):
+    req = urllib.request.Request(url, headers={**UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+def models_url(url):
+    u = (url or "").strip().rstrip("/")
+    for suf in ("/chat/completions", "/completions"):
+        if u.endswith(suf): return u[: -len(suf)] + "/models"
+    return u + "/models"
+
+def ver_tuple(v):
+    try: return tuple(int(x) for x in str(v).split("."))
+    except Exception: return None
+
+def update_check():
+    raw = http_get_text(UPDATE_URL)
+    m = re.search(r'^VERSION = "([^"]+)"', raw, re.M)
+    remote = m.group(1) if m else None
+    a, b = ver_tuple(remote), ver_tuple(VERSION)
+    available = (a > b) if (a and b) else bool(remote and remote != VERSION)
+    return {"local": VERSION, "remote": remote or "؟", "available": available}
+
+def do_update():
+    """يرجع (نجاح، رسالة، هل تغيّر الملف)."""
+    me = Path(__file__).resolve()
+    if (APP_DIR / ".git").exists() and shutil.which("git"):
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        r = subprocess.run(["git", "-C", str(APP_DIR), "pull", "--ff-only"], capture_output=True, text=True,
+                           timeout=120, stdin=subprocess.DEVNULL, env=env)
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            return False, "فشل git pull (قد توجد تعديلات محلية أو المستودع خاص): " + out[-300:], False
+        if "up to date" in out.lower() or "up-to-date" in out.lower():
+            return True, "أنت على آخر نسخة.", False
+        try:
+            compile(me.read_text(encoding="utf-8"), str(me), "exec")
+        except SyntaxError as e:
+            subprocess.run(["git", "-C", str(APP_DIR), "reset", "--hard", "ORIG_HEAD"], capture_output=True, timeout=60)
+            return False, "النسخة الجديدة فيها خطأ برمجي (%s) فتم الرجوع للنسخة السابقة." % e, False
+        return True, "تم التحديث من GitHub. جاري إعادة التشغيل...", True
+    raw = http_get_text(UPDATE_URL, limit=5_000_000)
+    try:
+        compile(raw, "update", "exec")
+    except SyntaxError as e:
+        return False, "الملف المنزَّل فيه خطأ برمجي (%s)؛ لم يُطبَّق." % e, False
+    if "Flask(" not in raw or "VERSION" not in raw:
+        return False, "الملف المنزَّل لا يشبه برنامج OBG؛ تأكد من رابط التحديث.", False
+    if raw == me.read_text(encoding="utf-8", errors="replace"):
+        return True, "أنت على آخر نسخة.", False
+    shutil.copy2(str(me), str(me) + ".bak")
+    tmp = me.with_name(me.name + ".new")
+    tmp.write_text(raw, encoding="utf-8"); os.replace(str(tmp), str(me))
+    return True, "تم تنزيل النسخة الجديدة (النسخة السابقة محفوظة بامتداد .bak). جاري إعادة التشغيل...", True
+
+def restart_app():
+    terminal_log("إعادة تشغيل البرنامج بعد التحديث...")
+    try:
+        os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
+    except Exception as e:
+        terminal_log("تعذرت إعادة التشغيل تلقائياً: %s — شغّله يدوياً." % e)
 
 @app.get("/api/config")
 def config_get():
-    return jsonify({"api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL, "configured": bool(API_KEY)})
+    return jsonify({"api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL,
+                    "update_url": UPDATE_URL, "version": VERSION, "configured": bool(API_URL and MODEL)})
 
 @app.post("/api/config")
 def config_set():
     b = request.get_json(silent=True) or {}
     try:
-        save_config(b.get("api_key"), b.get("api_url"), b.get("model"))
+        save_config(b.get("api_key"), b.get("api_url"), b.get("model"), b.get("update_url"))
         terminal_log("تم تحديث إعدادات API.")
         return jsonify({"ok": True, "api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL})
     except Exception as e:
         return jsonify({"error": redact(e)}), 400
 
+@app.post("/api/config/models")
+def config_models():
+    b = request.get_json(silent=True) or {}
+    url = str(b.get("api_url") or API_URL).strip()
+    key = str(b.get("api_key") or API_KEY).strip()
+    if not url.startswith(("https://", "http://")): return jsonify({"ok": False, "error": "اكتب رابط API أولاً."})
+    try:
+        raw = http_get_text(models_url(url), {"Authorization": "Bearer " + key} if key else {})
+        d = json.loads(raw)
+        items = d.get("data") if isinstance(d, dict) else d
+        if not items and isinstance(d, dict): items = d.get("models")
+        ids = sorted({str(x.get("id") or x.get("name")) for x in (items or []) if isinstance(x, dict) and (x.get("id") or x.get("name"))})
+        return jsonify({"ok": True, "models": ids[:600]})
+    except urllib.error.HTTPError as e:
+        return jsonify({"ok": False, "error": "HTTP %s من المزود (تأكد من المفتاح؛ بعض المزودين لا يدعمون قائمة الموديلات)." % e.code})
+    except Exception as e:
+        return jsonify({"ok": False, "error": redact(e)})
+
 @app.post("/api/config/test")
 def config_test():
     try:
-        out = model_request([{"role": "user", "content": "قل: تم"}], None, 1)
+        out = model_request([{"role": "user", "content": "قل: تم"}], None, 3)
         return jsonify({"ok": True, "reply": out[:100]})
     except Exception as e:
         return jsonify({"ok": False, "error": redact(e)})
+
+@app.get("/api/update/check")
+def update_check_api():
+    try:
+        return jsonify(update_check())
+    except Exception as e:
+        return jsonify({"error": "تعذر فحص التحديث: " + redact(e)})
+
+@app.post("/api/update")
+def update_apply():
+    with jobs_lock:
+        busy = any(j["status"] != "done" for j in jobs.values())
+    if busy:
+        return jsonify({"ok": False, "message": "توجد مهمة تعمل الآن؛ أوقفها أو انتظر قبل التحديث."})
+    try:
+        ok, msg, changed = do_update()
+    except Exception as e:
+        return jsonify({"ok": False, "message": "فشل التحديث: " + redact(e)})
+    if ok and changed:
+        threading.Timer(1.5, restart_app).start()
+    return jsonify({"ok": ok, "message": msg, "restarting": bool(ok and changed)})
+
+@app.errorhandler(Exception)
+def on_error(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException): return e
+    terminal_log("خطأ داخلي: %s" % e, echo=False)
+    return jsonify({"error": "خطأ داخلي: " + redact(e)}), 500
 
 @app.get("/api/session/<sid>")
 def session_log_api(sid):
@@ -803,7 +945,7 @@ PAGE = r"""
 .item{background:#14171c;border-radius:10px;padding:9px 10px;margin-bottom:8px;font-size:13px;line-height:1.6}.item small{display:block;color:#9ba2ad}.item .row{display:flex;gap:6px;margin-top:6px}.item button{background:#333a42;border:0;color:#fff;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:12px}.item button.red{background:#7a2e2e}
 .logbox{background:#0c0f13;color:#b8e8c9;font:11px/1.5 monospace;direction:ltr;text-align:left;white-space:pre-wrap;max-height:200px;overflow:auto;border-radius:10px;padding:8px;margin:8px 0 0}
 .wide{width:100%;margin-bottom:8px;background:#262a30;border:1px solid #444a52;color:#eee;border-radius:10px;padding:11px;cursor:pointer}
-.setup{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px;z-index:20}.setupcard{width:min(560px,100%);background:#20242a;border:1px solid #4b535e;border-radius:18px;padding:20px}.setupcard h2{margin:0 0 8px}.setupcard p{color:#b5bdc8;font-size:13px;line-height:1.7}.setupcard textarea{width:100%;min-height:110px;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:white;font:15px Arial;resize:vertical}.setupcard button{margin-top:10px;background:#16865b;color:white;border:0;border-radius:10px;padding:12px 18px;width:100%;font-weight:bold}.setupcard button.skip{background:#333a42}.setupcard input{width:100%;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:#fff;font:15px Arial;margin-bottom:8px}.lbl{display:block;font-size:13px;color:#b5bdc8;margin:6px 0 4px}.hidden{display:none!important}
+.setup{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px;z-index:20}.setupcard{width:min(560px,100%);background:#20242a;border:1px solid #4b535e;border-radius:18px;padding:20px}.setupcard h2{margin:0 0 8px}.setupcard p{color:#b5bdc8;font-size:13px;line-height:1.7}.setupcard textarea{width:100%;min-height:110px;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:white;font:15px Arial;resize:vertical}.setupcard button{margin-top:10px;background:#16865b;color:white;border:0;border-radius:10px;padding:12px 18px;width:100%;font-weight:bold}.setupcard button.skip{background:#333a42}.setupcard input{width:100%;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:#fff;font:15px Arial;margin-bottom:8px}.lbl{display:block;font-size:13px;color:#b5bdc8;margin:6px 0 4px}.presets button{width:auto;margin:6px 6px 0 0;padding:8px 12px;font-size:13px}.setupcard hr{border:0;border-top:1px solid #3b4149;margin:14px 0}.setupcard h3{margin:6px 0}.hidden{display:none!important}
 </style></head><body>
 <div class="app">
 <header class="top"><div class="topgroup"><button class="circle" id="menubtn" onclick="openPanel()">☰<span id="badge" class="badge hidden"></span></button><b>OBG AI PRO</b></div>
@@ -824,11 +966,18 @@ PAGE = r"""
 <div class="ps"><h4>عمليات الخلفية</h4><div id="sess"></div><pre id="logbox" class="logbox hidden"></pre></div>
 <div class="ps"><button class="wide" onclick="newChat();closePanel()">＋ محادثة جديدة</button><button class="wide" onclick="openCfg()">🔑 إعدادات API (المفتاح والموديل)</button><button class="wide" onclick="document.getElementById('setup').classList.remove('hidden');closePanel()">تعديل وصف البيئة</button><div class="muted" id="info"></div></div>
 </aside>
-<div id="cfg" class="setup hidden"><div class="setupcard"><h2>إعدادات API</h2><p>غيّر مفتاح OpenRouter أو رابط الـ API أو اسم الموديل. تُحفظ على جهازك فقط داخل مجلد obg_workspace. اترك حقل المفتاح فارغاً للإبقاء على الحالي.</p>
-<label class="lbl">المفتاح <span id="cfgmask" class="muted"></span></label><input id="cfgkey" type="password" autocomplete="off" placeholder="sk-or-v1-...">
-<label class="lbl">رابط API</label><input id="cfgurl" dir="ltr">
-<label class="lbl">اسم الموديل</label><input id="cfgmodel" dir="ltr">
-<button onclick="saveCfg()">حفظ</button><button class="skip" onclick="testCfg()">اختبار الاتصال (بعد الحفظ)</button><button class="skip" onclick="closeCfg()">إغلاق</button><div id="cfgstatus" class="muted"></div></div></div>
+<div id="cfg" class="setup hidden"><div class="setupcard" style="max-height:92vh;overflow:auto"><h2>إعدادات الموديل</h2><p>أدخل رابط API والمفتاح واسم الموديل من أي مزود يدعم صيغة chat/completions.</p>
+<div class="presets"><span class="muted">قوالب للرابط:</span><br><button class="skip" onclick="preset('openrouter')">OpenRouter</button><button class="skip" onclick="preset('nvidia')">NVIDIA</button><button class="skip" onclick="preset('groq')">Groq</button><button class="skip" onclick="preset('dolphin')">Dolphin</button><button class="skip" onclick="preset('ollama')">Ollama</button></div>
+<label class="lbl">رابط API (ينتهي غالباً بـ /chat/completions)</label><input id="cfgurl" dir="ltr" placeholder="https://.../v1/chat/completions">
+<label class="lbl">المفتاح <span id="cfgmask" class="muted"></span></label><input id="cfgkey" type="password" autocomplete="off" placeholder="اتركه فارغاً للإبقاء على الحالي">
+<label class="lbl">اسم الموديل</label><input id="cfgmodel" dir="ltr" list="mlist" placeholder="اكتبه أو اضغط جلب الموديلات"><datalist id="mlist"></datalist>
+<button class="skip" onclick="fetchModels()">📋 جلب الموديلات المتاحة</button>
+<button onclick="saveCfg()">حفظ</button><button class="skip" onclick="testCfg()">حفظ + اختبار الاتصال</button>
+<div id="cfgstatus" class="muted"></div><hr>
+<h3>التحديث من GitHub</h3><div class="muted" id="verinfo"></div>
+<label class="lbl">رابط ملف التحديث (raw)</label><input id="cfgupd" dir="ltr">
+<button class="skip" onclick="checkUpdate()">🔎 تحقق من التحديث</button><button class="skip" onclick="doUpdate()">⬇️ حدّث الآن وأعد التشغيل</button>
+<button class="skip" onclick="closeCfg()">إغلاق</button></div></div>
 <div id="setup" class="setup hidden"><div class="setupcard"><h2>تهيئة بيئة العمل</h2><p>اكتب تفاصيل بيئتك (الجهاز، الأدوات، مجلد العمل) ليختار OBG الأوامر المناسبة. سيجري فحصاً تلقائياً أيضاً.</p><textarea id="description" placeholder="اكتب بيئة عملي هنا..."></textarea><button onclick="saveSetup()">حفظ وفحص البيئة</button><button class="skip" onclick="saveSetup(true)">تخطي</button><div id="setupstatus" class="muted"></div></div></div>
 <script>
 let history=[],developer=false,web=true,auto=false,busy=false,pendingImage='',lastLine=0,job=null,panelOpen=false;
@@ -867,16 +1016,30 @@ async function send(text,img,approved){if(busy)return;history.forEach(h=>{h.img=
 try{let r=await fetch('/api/chat',{method:'POST',headers:JH,body:JSON.stringify({history,developer,web,auto,approved:!!approved})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الطلب');job=d.job_id;let res=await waitJob(job);if(res.error)throw Error(res.error);let reply=res.reply||'لم يصل رد.';history.push({role:'assistant',content:reply});if(res.plan)addPlan(res.plan);else add('assistant',reply)}catch(err){add('assistant','حدث خطأ: '+err.message)}finally{job=null;setBusy(false);$('input').focus();refreshPanel()}}
 $('form').addEventListener('submit',e=>{e.preventDefault();if(busy){if(job)fetch('/api/stop',{method:'POST',headers:JH,body:JSON.stringify({job_id:job})});return}let text=$('input').value.trim(),img=pendingImage;if(!text&&!img)return;pendingImage='';$('image').value='';$('input').value='';add('user',text||'حلل الصورة',img);send(text||'حلل الصورة المرفقة.',img,false)});
 $('input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('form').requestSubmit()}});
-async function openCfg(){closePanel();$('cfgstatus').textContent='';try{let r=await fetch('/api/config');let d=await r.json();$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgurl').value=d.api_url;$('cfgmodel').value=d.model;$('cfgkey').value=''}catch(e){$('cfgstatus').textContent='تعذر قراءة الإعدادات'}$('cfg').classList.remove('hidden')}
+function preset(k){const u={openrouter:'https://openrouter.ai/api/v1/chat/completions',nvidia:'https://integrate.api.nvidia.com/v1/chat/completions',groq:'https://api.groq.com/openai/v1/chat/completions',dolphin:'https://api.dolphinllm.com/v1/chat/completions',ollama:'http://127.0.0.1:11434/v1/chat/completions'};$('cfgurl').value=u[k]||''}
+async function openCfg(){closePanel();$('cfgstatus').textContent='';try{let r=await fetch('/api/config');let d=await r.json();$('cfgurl').value=d.api_url||'';$('cfgmodel').value=d.model||'';$('cfgupd').value=d.update_url||'';$('cfgkey').value='';$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('verinfo').textContent='الإصدار الحالي: '+d.version}catch(e){$('cfgstatus').textContent='تعذر قراءة الإعدادات'}$('cfg').classList.remove('hidden')}
 function closeCfg(){$('cfg').classList.add('hidden')}
-async function saveCfg(){$('cfgstatus').textContent='يحفظ...';try{let r=await fetch('/api/config',{method:'POST',headers:JH,body:JSON.stringify({api_key:$('cfgkey').value.trim(),api_url:$('cfgurl').value.trim(),model:$('cfgmodel').value.trim()})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الحفظ');$('cfgkey').value='';$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgstatus').textContent='✅ تم الحفظ. اضغط «اختبار الاتصال» للتأكد.'}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
-async function testCfg(){$('cfgstatus').textContent='يختبر الاتصال...';try{let r=await fetch('/api/config/test',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=d.ok?'✅ يعمل. رد الموديل: '+d.reply:'❌ '+d.error}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
-async function init(){setMode(false,true);try{let r=await fetch('/api/health');let d=await r.json();if(!d.profile_saved)$('setup').classList.remove('hidden')}catch(e){}refreshPanel()}init();setInterval(pollTerminal,900);setInterval(refreshPanel,3000);
+async function saveCfg(){$('cfgstatus').textContent='يحفظ...';try{let r=await fetch('/api/config',{method:'POST',headers:JH,body:JSON.stringify({api_key:$('cfgkey').value.trim(),api_url:$('cfgurl').value.trim(),model:$('cfgmodel').value.trim(),update_url:$('cfgupd').value.trim()})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الحفظ');$('cfgkey').value='';$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgstatus').textContent='✅ تم الحفظ.';refreshPanel();return true}catch(e){$('cfgstatus').textContent='❌ '+e.message;return false}}
+async function testCfg(){if(!(await saveCfg()))return;$('cfgstatus').textContent='يختبر الاتصال...';try{let r=await fetch('/api/config/test',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=d.ok?'✅ يعمل. رد الموديل: '+d.reply:'❌ '+d.error}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function fetchModels(){$('cfgstatus').textContent='يجلب الموديلات...';try{let r=await fetch('/api/config/models',{method:'POST',headers:JH,body:JSON.stringify({api_url:$('cfgurl').value.trim(),api_key:$('cfgkey').value.trim()})});let d=await r.json();if(!d.ok)throw Error(d.error);let dl=$('mlist');dl.textContent='';d.models.forEach(n=>{let o=document.createElement('option');o.value=n;dl.append(o)});$('cfgstatus').textContent='✅ '+d.models.length+' موديل. اضغط على خانة الموديل لتختار (أو اكتب للبحث).'}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function checkUpdate(){$('cfgstatus').textContent='يتحقق...';try{let r=await fetch('/api/update/check');let d=await r.json();$('cfgstatus').textContent=d.error?('❌ '+d.error):(d.available?'🔔 يوجد تحديث: '+d.remote+' (الحالي '+d.local+')':'✅ أنت على آخر إصدار ('+d.local+')')}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function doUpdate(){if(busy){$('cfgstatus').textContent='انتظر انتهاء المهمة الحالية أولاً.';return}$('cfgstatus').textContent='يحدّث...';try{let r=await fetch('/api/update',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=(d.ok?'✅ ':'❌ ')+d.message;if(d.restarting){for(let i=0;i<40;i++){await sleep(1000);try{let h=await fetch('/api/health');if(h.ok){location.reload();return}}catch(e){}}}}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function init(){setMode(false,true);try{let r=await fetch('/api/health');let d=await r.json();if(!d.api_configured){openCfg()}else if(!d.profile_saved){$('setup').classList.remove('hidden')}}catch(e){}refreshPanel()}init();setInterval(pollTerminal,900);setInterval(refreshPanel,3000);
 </script></body></html>
 """
 
 if __name__ == "__main__":
-    terminal_log("%s بدأ على http://%s:%s" % (APP_NAME, HOST, PORT))
-    if not API_KEY:
-        terminal_log("تحذير: المفتاح غير مضبوط (OPENROUTER_API_KEY).")
+    import socket
+    _s = socket.socket()
+    try:
+        _s.bind((HOST, PORT))
+    except OSError:
+        print("[OBG] المنفذ %s مشغول (برنامج آخر يعمل). أوقفه أو شغّل بمنفذ ثانٍ: OBG_PORT=5001 python %s" % (PORT, os.path.basename(sys.argv[0])))
+        sys.exit(1)
+    finally:
+        _s.close()
+    terminal_log("%s %s على http://%s:%s" % (APP_NAME, VERSION, HOST, PORT))
+    if not (API_URL and MODEL):
+        terminal_log("لم تُضبط إعدادات الموديل بعد؛ افتح الواجهة وأدخل الرابط والمفتاح والموديل.")
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
+
