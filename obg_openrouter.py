@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # OBG AI PRO 6 - يعمل مع أي مزود (رابط + مفتاح + موديل) | وضع عادي (ويب) + وضع مطوّر | تحديث من GitHub
-import os, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
+import sys
+import os, sys, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
 import urllib.parse, urllib.request, urllib.error, html
 from pathlib import Path
 from html.parser import HTMLParser
