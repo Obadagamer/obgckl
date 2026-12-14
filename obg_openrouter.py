@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # OBG AI PRO 6 - يعمل مع أي مزود (رابط + مفتاح + موديل) | وضع عادي (ويب) + وضع مطوّر | تحديث من GitHub
-import sys
 import os, sys, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
 import urllib.parse, urllib.request, urllib.error, html
 from pathlib import Path
@@ -31,7 +30,7 @@ PROFILE_PATH = WORK_DIR / "environment_profile.json"
 CONFIG_PATH = WORK_DIR / "config_obg.json"
 LEGACY_CONFIG = WORK_DIR / "config_openrouter.json"
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "6.0"
+VERSION = "6.1"
 UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_openrouter.py")
 
 def load_config():
@@ -539,7 +538,7 @@ TOOL_RE = re.compile(r"<(%s)>\s*(.*?)\s*</\1>" % TOOL_NAMES, re.S | re.I)
 WEB_TOOLS = {"search", "fetch", "see"}
 DEV_TOOLS = set(TOOL_NAMES.split("|")) - WEB_TOOLS
 
-def parse_tools(text):
+def _parse_xml_tools(text):
     out = []
     for m in TOOL_RE.finditer(text):
         raw = m.group(2).strip() or "{}"
@@ -550,6 +549,31 @@ def parse_tools(text):
         except Exception as e:
             out.append((m.group(1).lower(), {}, "JSON غير صالح: %s" % e))
     return out
+
+SPECIAL_RE = re.compile(r"<\|[^<>|]{0,60}\|>")
+
+def _parse_alt_tools(text):
+    """يفهم صيغ استدعاء الأدوات الأصلية لبعض الموديلات، مثل {"name":"search","args":{...}} أو رموز <|...|>."""
+    out, seen = [], set()
+    dec = json.JSONDecoder(strict=False)
+    for m in re.finditer(r'\{\s*"name"\s*:\s*"(%s)"' % TOOL_NAMES, text, re.I):
+        try:
+            obj, _ = dec.raw_decode(text[m.start():])
+        except Exception:
+            continue
+        args = obj.get("args", obj.get("arguments", obj.get("parameters", {})))
+        if isinstance(args, str):
+            try: args = json.loads(args)
+            except Exception: args = {}
+        if not isinstance(args, dict): continue
+        key = (str(obj.get("name")).lower(), json.dumps(args, sort_keys=True, ensure_ascii=False))
+        if key in seen: continue
+        seen.add(key)
+        out.append((key[0], args, None))
+    return out
+
+def parse_tools(text):
+    return _parse_xml_tools(text) or _parse_alt_tools(text)
 
 def execute_tool(name, a, stop):
     g = a.get
@@ -646,7 +670,7 @@ def process_chat(job, history, developer, web=True, approved=False):
             continue
         if not calls:
             done = "[DONE]" in answer
-            cleaned = PLAN_RE.sub("", TOOL_RE.sub("", answer)).replace("[DONE]", "").strip() or answer.strip() or "تم."
+            cleaned = SPECIAL_RE.sub("", PLAN_RE.sub("", TOOL_RE.sub("", answer))).replace("[DONE]", "").strip() or SPECIAL_RE.sub("", answer).strip() or "تم."
             if developer and used and not done and nudges < 2:
                 nudges += 1
                 messages.append({"role": "assistant", "content": answer})
@@ -1043,4 +1067,3 @@ if __name__ == "__main__":
     if not (API_URL and MODEL):
         terminal_log("لم تُضبط إعدادات الموديل بعد؛ افتح الواجهة وأدخل الرابط والمفتاح والموديل.")
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
-
