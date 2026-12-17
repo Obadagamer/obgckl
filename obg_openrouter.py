@@ -1,37 +1,37 @@
 #!/usr/bin/env python3
-# OBG AI PRO 6 - يعمل مع أي مزود (رابط + مفتاح + موديل) | وضع عادي (ويب) + وضع مطوّر | تحديث من GitHub
+# OBG AI LOCAL - تشغيل واحد: يحدّث الحزم، يثبّت Ollama والموديل، يختبره، ثم يفتح الواجهة | موديل محلي بلا إنترنت أو رصيد
 import os, sys, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
 import urllib.parse, urllib.request, urllib.error, html
 from pathlib import Path
 from html.parser import HTMLParser
 from flask import Flask, request, jsonify, Response
 
-APP_NAME = "OBG AI PRO"
+APP_NAME = "OBG AI LOCAL"
 def _env(*names, default=""):
     for n in names:
         v = os.environ.get(n, "").strip()
         if v: return v
     return default
 
-API_KEY = _env("OBG_API_KEY", "OPENROUTER_API_KEY", "DOLPHIN_API_KEY")
-API_URL = _env("OBG_API_URL", "OPENROUTER_API_URL", "DOLPHIN_API_URL")
-MODEL = _env("OBG_MODEL", "OPENROUTER_MODEL", "DOLPHIN_MODEL")
-MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "8192"))  # حد طول الرد
-TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.2"))
-REQ_TIMEOUT = int(os.environ.get("OBG_TIMEOUT", "90"))  # مهلة انتظار رد الموديل بالثواني
+API_KEY = _env("OBG_LOCAL_KEY")
+API_URL = _env("OBG_LOCAL_URL", default="http://127.0.0.1:11434/v1/chat/completions")
+MODEL = _env("OBG_LOCAL_MODEL", default="dolphin-phi")
+MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "2048"))  # حد طول الرد
+TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.6"))
+REQ_TIMEOUT = int(os.environ.get("OBG_TIMEOUT", "600"))  # مهلة انتظار رد الموديل بالثواني
 USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # خاص ببعض المزودين مثل OpenRouter
 HOST = os.environ.get("OBG_HOST", "127.0.0.1")
-PORT = int(os.environ.get("OBG_PORT", "5000"))
+PORT = int(os.environ.get("OBG_PORT", "5001"))
 HOME = Path.home().resolve()
 WORK_DIR = Path(os.environ.get("OBG_WORK_DIR", str(HOME / "obg_workspace"))).expanduser().resolve()
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = WORK_DIR / "obg_terminal.log"
 PROFILE_PATH = WORK_DIR / "environment_profile.json"
-CONFIG_PATH = WORK_DIR / "config_obg.json"
-LEGACY_CONFIG = WORK_DIR / "config_openrouter.json"
+CONFIG_PATH = WORK_DIR / "config_local.json"
+LEGACY_CONFIG = WORK_DIR / "config_local_unused.json"
 APP_DIR = Path(__file__).resolve().parent
 VERSION = "6.1"
-UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_openrouter.py")
+UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_local.py")
 
 def load_config():
     global API_KEY, API_URL, MODEL, UPDATE_URL
@@ -71,11 +71,11 @@ def save_config(key, url, model, update_url=""):
 
 load_config()
 MAX_BODY = 14 * 1024 * 1024
-MAX_STEPS = int(os.environ.get("OBG_MAX_STEPS", "150"))
+MAX_STEPS = int(os.environ.get("OBG_MAX_STEPS", "40"))
 COMMAND_TIMEOUT = 600
-MAX_OUTPUT = 24000
+MAX_OUTPUT = 8000
 API_RETRIES = 6
-CONTEXT_LIMIT = 110000
+CONTEXT_LIMIT = 14000
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
@@ -431,6 +431,56 @@ def grep_files(path, pattern):
     return "\n".join(out) or "لا نتائج."
 
 # ---------------- النموذج ----------------
+def ollama_base():
+    u = urllib.parse.urlparse(API_URL)
+    return "%s://%s" % (u.scheme or "http", u.netloc or "127.0.0.1:11434")
+
+def ollama_alive():
+    try:
+        with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+_ollama_lock = threading.Lock()
+
+def ensure_ollama():
+    """يشغّل خادم Ollama إن كان مطفياً (محلياً فقط)."""
+    if ollama_alive(): return True
+    if (urllib.parse.urlparse(API_URL).hostname or "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"): return False
+    exe = shutil.which("ollama")
+    if not exe:
+        terminal_log("Ollama غير مثبت. نفّذ: pkg install ollama")
+        return False
+    with _ollama_lock:
+        if ollama_alive(): return True
+        terminal_log("تشغيل Ollama...")
+        try:
+            env = {**os.environ}
+            for k, v in (("OLLAMA_CONTEXT_LENGTH", "4096"), ("OLLAMA_NUM_PARALLEL", "1"),
+                         ("OLLAMA_MAX_LOADED_MODELS", "1"), ("OLLAMA_KEEP_ALIVE", "5m")):
+                env.setdefault(k, v)
+            lf = open(str(WORK_DIR / "ollama.log"), "ab")
+            subprocess.Popen([exe, "serve"], stdout=lf, stderr=lf, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        except Exception as e:
+            terminal_log("تعذر تشغيل Ollama: %s" % e)
+            return False
+        for _ in range(80):
+            if ollama_alive():
+                terminal_log("Ollama شغال.")
+                return True
+            time.sleep(0.5)
+    terminal_log("Ollama لم يبدأ؛ راجع %s" % (WORK_DIR / "ollama.log"))
+    return False
+
+def model_installed():
+    try:
+        with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=10) as r:
+            names = [m.get("name", "") for m in json.loads(r.read().decode("utf-8", "replace")).get("models", [])]
+        return (MODEL in names or (MODEL + ":latest") in names), names
+    except Exception:
+        return False, []
+
 def model_request(messages, stop=None, retries=API_RETRIES):
     if not API_URL or not MODEL:
         raise RuntimeError("اضبط رابط API واسم الموديل (والمفتاح) من ☰ ← إعدادات API.")
@@ -467,10 +517,11 @@ def model_request(messages, stop=None, retries=API_RETRIES):
                 hint = {401: " — المفتاح غير صالح أو ناقص، غيّره من ☰ ← إعدادات API.",
                         402: " — الرصيد لا يكفي عند هذا المزود. اشحنه أو بدّل المزود/الموديل، أو قلّل الحد بـ OBG_MAX_TOKENS=4096.",
                         403: " — الوصول مرفوض: اقرأ الرسالة أعلاه (قد يكون الموديل غير متاح في منطقتك أو المفتاح غلط).",
-                        404: " — الرابط أو اسم الموديل غير صحيح. استخدم «جلب الموديلات» في ☰ ← إعدادات API."}.get(e.code, "")
+                        404: " — الموديل «%s» غير منزّل. نزّله من ☰ ← 🔑 إعدادات الموديل (زر التنزيل) أو بالأمر: ollama pull %s" % (MODEL, MODEL)}.get(e.code, "")
                 raise RuntimeError("المزود (%s) أعاد %s%s" % (host, last, hint))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
             last = redact(e)
+            if i == 0: ensure_ollama()
             if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
                 timeouts += 1
                 if timeouts >= 2:
@@ -531,6 +582,11 @@ CHAT_PROMPT = r"""
 - بعد البحث افتح أفضل نتيجة أو اثنتين بـ fetch إذا لم تكف المقتطفات، ثم أجب بإيجاز مع ذكر الروابط التي اعتمدت عليها.
 - إذا طلب المستخدم تنفيذ أوامر أو برمجة على الجهاز أو إنشاء ملفات، أخبره أن يفعّل «وضع المطوّر».
 - لخّص بكلماتك ولا تنسخ نصوصاً طويلة من المواقع.
+"""
+
+PLAIN_PROMPT = r"""
+أنت OBG AI، مساعد ذكي ودود. تحدث بالعربية بوضوح وبأسلوب طبيعي، وأجب مباشرة وباختصار ما لم يطلب المستخدم تفصيلاً.
+إذا لم تكن متأكداً من معلومة فقل ذلك بصراحة ولا تخترع.
 """
 
 TOOL_NAMES = "search|fetch|see|download|inspect|run|start|logs|stop|list|read|write|append|edit|grep|move|copy|mkdir|delete"
@@ -607,8 +663,8 @@ def make_messages(history, developer, approved=False, web=True):
         sp = DEV_PROMPT.replace("__ENV__", (prof[:3000] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
         if approved: sp += "\nالمستخدم وافق على الخطة. ابدأ التنفيذ فوراً بالأدوات ولا تطلب خطة جديدة."
     else:
-        sp = CHAT_PROMPT
-    if not web: sp += "\nأدوات الويب مطفأة حالياً؛ أخبر المستخدم إن احتاج الإنترنت."
+        sp = CHAT_PROMPT if web else PLAIN_PROMPT
+    if not web and developer: sp += "\nأدوات الويب مطفأة حالياً؛ أخبر المستخدم إن احتاج الإنترنت."
     msgs = [{"role": "system", "content": sp}]
     for i, item in enumerate(history):
         content = item["content"]; img = item.get("img", "") if i == len(history) - 1 else ""
@@ -871,6 +927,13 @@ def restart_app():
     except Exception as e:
         terminal_log("تعذرت إعادة التشغيل تلقائياً: %s — شغّله يدوياً." % e)
 
+@app.post("/api/models/pull")
+def models_pull():
+    name = str((request.get_json(silent=True) or {}).get("name", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", name): return jsonify({"error": "اسم موديل غير صالح."}), 400
+    if not ensure_ollama(): return jsonify({"error": "Ollama غير شغال أو غير مثبت (pkg install ollama)."}), 400
+    return jsonify({"ok": True, "result": start_background("ollama pull " + name)})
+
 @app.get("/api/config")
 def config_get():
     return jsonify({"api_key_masked": mask_key(API_KEY), "api_url": API_URL, "model": MODEL,
@@ -949,7 +1012,7 @@ def session_stop_api(sid):
     return jsonify({"result": stop_background(sid)})
 
 PAGE = r"""
-<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#17191d"><title>OBG AI PRO</title>
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#17191d"><title>OBG AI LOCAL</title>
 <style>
 *{box-sizing:border-box}html,body{margin:0}body{background:#202226;color:#eee;font-family:Arial,Tahoma,sans-serif;height:100dvh;overflow:hidden}.app{height:100%;display:flex;flex-direction:column}
 .top{height:56px;flex:0 0 56px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid #393d44;background:#1a1d21}.topgroup{display:flex;align-items:center;gap:9px}
@@ -973,9 +1036,9 @@ PAGE = r"""
 .setup{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px;z-index:20}.setupcard{width:min(560px,100%);background:#20242a;border:1px solid #4b535e;border-radius:18px;padding:20px}.setupcard h2{margin:0 0 8px}.setupcard p{color:#b5bdc8;font-size:13px;line-height:1.7}.setupcard textarea{width:100%;min-height:110px;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:white;font:15px Arial;resize:vertical}.setupcard button{margin-top:10px;background:#16865b;color:white;border:0;border-radius:10px;padding:12px 18px;width:100%;font-weight:bold}.setupcard button.skip{background:#333a42}.setupcard input{width:100%;background:#12161b;border:1px solid #4b535e;border-radius:12px;padding:12px;color:#fff;font:15px Arial;margin-bottom:8px}.lbl{display:block;font-size:13px;color:#b5bdc8;margin:6px 0 4px}.presets button{width:auto;margin:6px 6px 0 0;padding:8px 12px;font-size:13px}.setupcard hr{border:0;border-top:1px solid #3b4149;margin:14px 0}.setupcard h3{margin:6px 0}.hidden{display:none!important}
 </style></head><body>
 <div class="app">
-<header class="top"><div class="topgroup"><button class="circle" id="menubtn" onclick="openPanel()">☰<span id="badge" class="badge hidden"></span></button><b>OBG AI PRO</b></div>
+<header class="top"><div class="topgroup"><button class="circle" id="menubtn" onclick="openPanel()">☰<span id="badge" class="badge hidden"></span></button><b>OBG AI LOCAL</b></div>
 <div class="topgroup"><span id="status" class="muted">جاهز</span><div class="seg"><button id="m0" class="on" onclick="setMode(false)">عادي</button><button id="m1" onclick="setMode(true)">مطوّر</button></div></div></header>
-<section id="chat" class="chat"><div class="msg assistant"><div class="avatar">OBG</div><div class="body">أهلاً بك. في الوضع العادي أبحث في الإنترنت وأفتح المواقع وأحلل الصور. فعّل «مطوّر» لتنفيذ الأوامر وبناء المشاريع داخل Termux. القائمة ☰ تعرض كل ما يعمل الآن.</div></div></section>
+<section id="chat" class="chat"><div class="msg assistant"><div class="avatar">OBG</div><div class="body">أهلاً بك 👋 اكتب لي أي شي وأرد عليك مباشرة، والموديل يعمل على جوالك بدون إنترنت. فعّل «الويب» من القائمة ☰ إذا تبغاني أبحث في الإنترنت، أو «مطوّر» لتنفيذ الأوامر داخل Termux.</div></div></section>
 <section id="termwrap" class="termwrap hidden"><div class="termhead"><span>● طرفية Termux المباشرة</span><button class="smallbtn" onclick="clearTerminal()">مسح</button></div><div id="terminal" class="terminal">بانتظار أوامر OBG...</div></section>
 <div class="composearea"><form id="form" class="compose"><input type="file" id="image" accept="image/*" hidden><button class="circle" type="button" onclick="document.getElementById('image').click()">＋</button><textarea id="input" rows="1" placeholder="اكتب رسالتك..."></textarea><button class="circle send" id="send" type="submit">↑</button></form><div class="hint" id="hint"></div></div>
 </div>
@@ -983,7 +1046,7 @@ PAGE = r"""
 <aside id="panel" class="panel">
 <div class="ph"><b>لوحة التحكم</b><button class="smallbtn" onclick="closePanel()">✕</button></div>
 <div class="ps"><h4>الأدوات والإضافات</h4>
-<label class="sw"><span>🌐 الويب: بحث وفتح مواقع وصور</span><input type="checkbox" id="swWeb" checked onchange="web=this.checked;renderCaps()"></label>
+<label class="sw"><span>🌐 الويب: بحث وفتح مواقع وصور</span><input type="checkbox" id="swWeb" onchange="web=this.checked;renderCaps()"></label>
 <label class="sw"><span>⚙️ وضع المطوّر: أوامر وملفات في Termux</span><input type="checkbox" id="swDev" onchange="setMode(this.checked)"></label>
 <label class="sw"><span>⏩ تنفيذ الخطط تلقائياً بدون سؤالي</span><input type="checkbox" id="swAuto" onchange="auto=this.checked;renderCaps()"></label>
 <div id="caps" class="chips"></div></div>
@@ -996,7 +1059,7 @@ PAGE = r"""
 <label class="lbl">رابط API (ينتهي غالباً بـ /chat/completions)</label><input id="cfgurl" dir="ltr" placeholder="https://.../v1/chat/completions">
 <label class="lbl">المفتاح <span id="cfgmask" class="muted"></span></label><input id="cfgkey" type="password" autocomplete="off" placeholder="اتركه فارغاً للإبقاء على الحالي">
 <label class="lbl">اسم الموديل</label><input id="cfgmodel" dir="ltr" list="mlist" placeholder="اكتبه أو اضغط جلب الموديلات"><datalist id="mlist"></datalist>
-<button class="skip" onclick="fetchModels()">📋 جلب الموديلات المتاحة</button>
+<button class="skip" onclick="fetchModels()">📋 جلب الموديلات المنزّلة</button><button class="skip" onclick="pullModel()">⬇️ تنزيل الموديل المكتوب أعلاه (Ollama)</button>
 <button onclick="saveCfg()">حفظ</button><button class="skip" onclick="testCfg()">حفظ + اختبار الاتصال</button>
 <div id="cfgstatus" class="muted"></div><hr>
 <h3>التحديث من GitHub</h3><div class="muted" id="verinfo"></div>
@@ -1005,7 +1068,7 @@ PAGE = r"""
 <button class="skip" onclick="closeCfg()">إغلاق</button></div></div>
 <div id="setup" class="setup hidden"><div class="setupcard"><h2>تهيئة بيئة العمل</h2><p>اكتب تفاصيل بيئتك (الجهاز، الأدوات، مجلد العمل) ليختار OBG الأوامر المناسبة. سيجري فحصاً تلقائياً أيضاً.</p><textarea id="description" placeholder="اكتب بيئة عملي هنا..."></textarea><button onclick="saveSetup()">حفظ وفحص البيئة</button><button class="skip" onclick="saveSetup(true)">تخطي</button><div id="setupstatus" class="muted"></div></div></div>
 <script>
-let history=[],developer=false,web=true,auto=false,busy=false,pendingImage='',lastLine=0,job=null,panelOpen=false;
+let history=[],developer=false,web=false,auto=false,busy=false,pendingImage='',lastLine=0,job=null,panelOpen=false;
 const $=x=>document.getElementById(x),sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const JH={'Content-Type':'application/json'};
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
@@ -1021,7 +1084,7 @@ no.onclick=()=>{lock();add('assistant','تم إلغاء الخطة.')};
 bar.append(ok,ed,no);b.append(bar);row.append(b);$('chat').append(row);scrollDown()}
 function renderCaps(){const c=$('caps');c.textContent='';[['بحث ويب',web],['فتح صفحات',web],['رؤية صور',web],['أوامر Termux',developer],['ملفات ومشاريع',developer],['خطط بموافقتي',developer&&!auto]].forEach(x=>c.append(el('span','chip'+(x[1]?' on':''),x[0])))}
 function setMode(d,silent){developer=!!d;$('m0').classList.toggle('on',!developer);$('m1').classList.toggle('on',developer);$('swDev').checked=developer;$('termwrap').classList.toggle('hidden',!developer);
-$('hint').textContent=developer?'وضع المطوّر: للمهام الثقيلة يعرض خطة وينتظر موافقتك ثم ينفّذ ويكمل. زر ■ للإيقاف.':'الوضع العادي: محادثة مع بحث على الإنترنت وفتح المواقع وتحليل الصور.';renderCaps();if(!silent)add('assistant',developer?'تم تفعيل وضع المطوّر: تنفيذ أوامر وإنشاء ملفات داخل Termux.':'رجعت للوضع العادي: محادثة وبحث وفتح مواقع.')}
+$('hint').textContent=developer?'وضع المطوّر: للمهام الثقيلة يعرض خطة وينتظر موافقتك ثم ينفّذ ويكمل. زر ■ للإيقاف.':'الوضع العادي: محادثة طبيعية مع الموديل المحلي (فعّل الويب من ☰ للبحث).';renderCaps();if(!silent)add('assistant',developer?'تم تفعيل وضع المطوّر: تنفيذ أوامر وإنشاء ملفات داخل Termux.':'رجعت للوضع العادي: محادثة وبحث وفتح مواقع.')}
 function newChat(){history=[];$('chat').textContent='';add('assistant','محادثة جديدة. اكتب المطلوب.')}
 function appendTerminal(lines){for(const x of lines){lastLine=Math.max(lastLine,x.id);$('terminal').textContent+='\n['+x.time+'] '+x.text}let t=$('terminal').textContent;if(t.length>30000)$('terminal').textContent=t.slice(-20000);$('terminal').scrollTop=$('terminal').scrollHeight}
 async function pollTerminal(){if(!developer)return;try{let r=await fetch('/api/terminal?after='+lastLine);let d=await r.json();appendTerminal(d.lines||[])}catch(e){}}
@@ -1047,11 +1110,92 @@ function closeCfg(){$('cfg').classList.add('hidden')}
 async function saveCfg(){$('cfgstatus').textContent='يحفظ...';try{let r=await fetch('/api/config',{method:'POST',headers:JH,body:JSON.stringify({api_key:$('cfgkey').value.trim(),api_url:$('cfgurl').value.trim(),model:$('cfgmodel').value.trim(),update_url:$('cfgupd').value.trim()})});let d=await r.json();if(!r.ok)throw Error(d.error||'فشل الحفظ');$('cfgkey').value='';$('cfgmask').textContent='(الحالي: '+d.api_key_masked+')';$('cfgstatus').textContent='✅ تم الحفظ.';refreshPanel();return true}catch(e){$('cfgstatus').textContent='❌ '+e.message;return false}}
 async function testCfg(){if(!(await saveCfg()))return;$('cfgstatus').textContent='يختبر الاتصال...';try{let r=await fetch('/api/config/test',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=d.ok?'✅ يعمل. رد الموديل: '+d.reply:'❌ '+d.error}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
 async function fetchModels(){$('cfgstatus').textContent='يجلب الموديلات...';try{let r=await fetch('/api/config/models',{method:'POST',headers:JH,body:JSON.stringify({api_url:$('cfgurl').value.trim(),api_key:$('cfgkey').value.trim()})});let d=await r.json();if(!d.ok)throw Error(d.error);let dl=$('mlist');dl.textContent='';d.models.forEach(n=>{let o=document.createElement('option');o.value=n;dl.append(o)});$('cfgstatus').textContent='✅ '+d.models.length+' موديل. اضغط على خانة الموديل لتختار (أو اكتب للبحث).'}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
+async function pullModel(){let name=$('cfgmodel').value.trim();if(!name){$('cfgstatus').textContent='اكتب اسم الموديل أولاً.';return}$('cfgstatus').textContent='يبدأ التنزيل...';try{let r=await fetch('/api/models/pull',{method:'POST',headers:JH,body:JSON.stringify({name})});let d=await r.json();$('cfgstatus').textContent=r.ok?'⬇️ بدأ التنزيل في الخلفية. تابعه من ☰ ← عمليات الخلفية ← السجل، وبعد ما ينتهي اضغط حفظ.':'❌ '+d.error}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
 async function checkUpdate(){$('cfgstatus').textContent='يتحقق...';try{let r=await fetch('/api/update/check');let d=await r.json();$('cfgstatus').textContent=d.error?('❌ '+d.error):(d.available?'🔔 يوجد تحديث: '+d.remote+' (الحالي '+d.local+')':'✅ أنت على آخر إصدار ('+d.local+')')}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
 async function doUpdate(){if(busy){$('cfgstatus').textContent='انتظر انتهاء المهمة الحالية أولاً.';return}$('cfgstatus').textContent='يحدّث...';try{let r=await fetch('/api/update',{method:'POST'});let d=await r.json();$('cfgstatus').textContent=(d.ok?'✅ ':'❌ ')+d.message;if(d.restarting){for(let i=0;i<40;i++){await sleep(1000);try{let h=await fetch('/api/health');if(h.ok){location.reload();return}}catch(e){}}}}catch(e){$('cfgstatus').textContent='❌ '+e.message}}
-async function init(){setMode(false,true);try{let r=await fetch('/api/health');let d=await r.json();if(!d.api_configured){openCfg()}else if(!d.profile_saved){$('setup').classList.remove('hidden')}}catch(e){}refreshPanel()}init();setInterval(pollTerminal,900);setInterval(refreshPanel,3000);
+async function init(){setMode(false,true);try{let r=await fetch('/api/health');let d=await r.json();if(!d.api_configured){openCfg()}}catch(e){}refreshPanel()}init();setInterval(pollTerminal,900);setInterval(refreshPanel,3000);
 </script></body></html>
 """
+
+def sh(cmd):
+    terminal_log("$ " + " ".join(cmd))
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    except Exception as e:
+        terminal_log("فشل التنفيذ: %s" % e)
+        return 1
+
+def bootstrap():
+    """تحديث الحزم، تثبيت Ollama، تنزيل الموديل، اختباره. يعيد True إذا كل شي جاهز."""
+    if os.environ.get("OBG_SKIP_BOOT") == "1": return True
+    if (urllib.parse.urlparse(API_URL).hostname or "") not in ("127.0.0.1", "localhost", "::1"):
+        terminal_log("الرابط ليس محلياً؛ تخطي تحضير Ollama.")
+        return True
+    termux = "com.termux" in os.environ.get("PREFIX", "") or Path("/data/data/com.termux").exists()
+    marker = WORK_DIR / ".pkg_updated"
+    stale = (not marker.exists()) or (time.time() - marker.stat().st_mtime > 86400)
+    if termux and (stale or os.environ.get("OBG_FORCE_UPDATE") == "1"):
+        terminal_log("1/6 تحديث حزم Termux (مرة كل 24 ساعة)...")
+        sh(["pkg", "update", "-y"])
+        sh(["pkg", "upgrade", "-y", "-o", "Dpkg::Options::=--force-confold"])
+        try: marker.touch()
+        except OSError: pass
+    else:
+        terminal_log("1/6 تحديث الحزم: تم مؤخراً (تخطي).")
+    terminal_log("2/6 فحص الأدوات المطلوبة...")
+    if termux:
+        for binary, pkg in (("ollama", "ollama"), ("curl", "curl"), ("termux-open-url", "termux-tools")):
+            if not shutil.which(binary):
+                terminal_log("تثبيت %s..." % pkg)
+                sh(["pkg", "install", "-y", pkg])
+    exe = shutil.which("ollama")
+    if not exe:
+        terminal_log("❌ Ollama غير موجود. في Termux جرّب: termux-change-repo ثم pkg update ثم pkg install ollama. وفي لينكس: https://ollama.com/download")
+        return False
+    if shutil.which("termux-wake-lock"):
+        sh(["termux-wake-lock"])
+    terminal_log("3/6 تشغيل خادم Ollama...")
+    if not ensure_ollama():
+        terminal_log("❌ تعذر تشغيل Ollama. راجع الملف %s" % (WORK_DIR / "ollama.log"))
+        return False
+    terminal_log("4/6 فحص الموديل «%s»..." % MODEL)
+    ok, names = model_installed()
+    if ok:
+        terminal_log("✅ الموديل منزّل مسبقاً.")
+    else:
+        terminal_log("الموديل غير منزّل؛ جاري التنزيل (قد يستغرق وقتاً حسب الإنترنت، ويكمل من حيث وقف لو انقطع)...")
+        for attempt in range(1, 5):
+            sh([exe, "pull", MODEL])
+            ok, _ = model_installed()
+            if ok: break
+            terminal_log("لم يكتمل التنزيل (محاولة %d/4)..." % attempt)
+            time.sleep(3)
+        if not ok:
+            terminal_log("❌ تعذر تنزيل الموديل. تأكد من الإنترنت واسم الموديل: " + MODEL)
+            return False
+        terminal_log("✅ تم تنزيل الموديل.")
+    terminal_log("5/6 اختبار الموديل (أول مرة قد يبطئ لأنه يتحمّل في الذاكرة)...")
+    try:
+        out = model_request([{"role": "user", "content": "قل: جاهز"}], None, 2)
+        terminal_log("✅ الموديل يعمل. رده: " + out.strip()[:80])
+    except Exception as e:
+        terminal_log("⚠️ فشل اختبار الموديل: %s" % e)
+        terminal_log("سأفتح الواجهة على أي حال، وتقدر تغيّر الموديل من ☰.")
+    return True
+
+def open_browser(url):
+    time.sleep(2)
+    for cmd in (["termux-open-url", url], ["xdg-open", url]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                return
+            except Exception:
+                pass
+    try:
+        import webbrowser; webbrowser.open(url)
+    except Exception:
+        pass
 
 if __name__ == "__main__":
     import socket
@@ -1059,11 +1203,15 @@ if __name__ == "__main__":
     try:
         _s.bind((HOST, PORT))
     except OSError:
-        print("[OBG] المنفذ %s مشغول (برنامج آخر يعمل). أوقفه أو شغّل بمنفذ ثانٍ: OBG_PORT=5001 python %s" % (PORT, os.path.basename(sys.argv[0])))
+        print("[OBG] المنفذ %s مشغول (نسخة ثانية تعمل). أوقفها بـ: pkill -f %s  أو شغّل بمنفذ آخر: OBG_PORT=%s python %s" % (PORT, os.path.basename(sys.argv[0]), PORT + 1, os.path.basename(sys.argv[0])))
         sys.exit(1)
     finally:
         _s.close()
-    terminal_log("%s %s على http://%s:%s" % (APP_NAME, VERSION, HOST, PORT))
-    if not (API_URL and MODEL):
-        terminal_log("لم تُضبط إعدادات الموديل بعد؛ افتح الواجهة وأدخل الرابط والمفتاح والموديل.")
+    if len(sys.argv) > 1 and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", sys.argv[1]):
+        MODEL = sys.argv[1]
+    terminal_log("%s %s | الموديل: %s" % (APP_NAME, VERSION, MODEL))
+    ready = bootstrap()
+    url = "http://%s:%s" % (HOST, PORT)
+    terminal_log(("6/6 ✅ كل شي جاهز. " if ready else "6/6 ⚠️ شغّلت الواجهة رغم وجود مشكلة. ") + "الموقع: " + url)
+    threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
