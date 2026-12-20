@@ -15,9 +15,13 @@ def _env(*names, default=""):
 
 API_KEY = _env("OBG_LOCAL_KEY")
 API_URL = _env("OBG_LOCAL_URL", default="http://127.0.0.1:11434/v1/chat/completions")
-MODEL = _env("OBG_LOCAL_MODEL", default="dolphin-phi")
+MODEL = _env("OBG_LOCAL_MODEL", default="hf.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF:Q4_K_M")
 MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "2048"))  # حد طول الرد
-TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.6"))
+TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.4"))
+TEMP_CHAT = float(os.environ.get("OBG_TEMP_CHAT", "0.4"))   # حرارة المحادثة (أقل = هلوسة أقل)
+TEMP_DEV = float(os.environ.get("OBG_TEMP_DEV", "0.15"))    # حرارة وضع المطوّر
+NUM_CTX = int(os.environ.get("OBG_NUM_CTX", "4096"))        # حجم السياق للموديل المضبوط
+TUNE = os.environ.get("OBG_TUNE", "1") == "1"               # ضبط الموديل تلقائياً (Modelfile)
 REQ_TIMEOUT = int(os.environ.get("OBG_TIMEOUT", "600"))  # مهلة انتظار رد الموديل بالثواني
 USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # خاص ببعض المزودين مثل OpenRouter
 HOST = os.environ.get("OBG_HOST", "127.0.0.1")
@@ -30,7 +34,7 @@ PROFILE_PATH = WORK_DIR / "environment_profile.json"
 CONFIG_PATH = WORK_DIR / "config_local.json"
 LEGACY_CONFIG = WORK_DIR / "config_local_unused.json"
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "6.1"
+VERSION = "6.2"
 UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_local.py")
 
 def load_config():
@@ -473,18 +477,59 @@ def ensure_ollama():
     terminal_log("Ollama لم يبدأ؛ راجع %s" % (WORK_DIR / "ollama.log"))
     return False
 
-def model_installed():
+def model_installed(name=None):
+    name = name or MODEL
     try:
         with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=10) as r:
             names = [m.get("name", "") for m in json.loads(r.read().decode("utf-8", "replace")).get("models", [])]
-        return (MODEL in names or (MODEL + ":latest") in names), names
+        return (name in names or (name + ":latest") in names), names
     except Exception:
         return False, []
 
-def model_request(messages, stop=None, retries=API_RETRIES):
+TUNED = {}
+_tune_lock = threading.Lock()
+
+def is_local():
+    return (urllib.parse.urlparse(API_URL).hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+def tuned_name(base):
+    return "obg-" + re.sub(r"[^a-z0-9._-]+", "-", base.lower()).strip("-")[:60]
+
+def ensure_tuned(base):
+    """ينشئ نسخة مضبوطة من الموديل عبر Modelfile: سياق أكبر (يمنع قصّ التعليمات)، حرارة منخفضة، عقوبة تكرار."""
+    if not TUNE or not is_local() or base.startswith("obg-"): return None
+    if base in TUNED: return TUNED[base]
+    with _tune_lock:
+        if base in TUNED: return TUNED[base]
+        exe = shutil.which("ollama")
+        if not exe or not model_installed(base)[0]: return None  # لا نخزّن النتيجة لنعيد المحاولة لاحقاً
+        name = tuned_name(base)
+        if model_installed(name)[0]:
+            TUNED[base] = name
+            return name
+        mf = WORK_DIR / ("Modelfile." + name)
+        try:
+            mf.write_text("FROM %s\nPARAMETER num_ctx %d\nPARAMETER temperature 0.4\nPARAMETER top_p 0.9\nPARAMETER repeat_penalty 1.15\nPARAMETER num_predict 1536\n" % (base, NUM_CTX), encoding="utf-8")
+            terminal_log("ضبط الموديل (سياق %d، تكرار أقل)..." % NUM_CTX)
+            r = subprocess.run([exe, "create", name, "-f", str(mf)], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+            if r.returncode == 0 and model_installed(name)[0]:
+                TUNED[base] = name
+                terminal_log("✅ تم ضبط الموديل: " + name)
+                return name
+            terminal_log("تعذر ضبط الموديل، سأستخدمه كما هو: " + (r.stderr or r.stdout)[-200:])
+        except Exception as e:
+            terminal_log("تعذر ضبط الموديل: %s" % e)
+        TUNED[base] = None
+        return None
+
+def effective_model():
+    return ensure_tuned(MODEL) or MODEL
+
+def model_request(messages, stop=None, retries=API_RETRIES, temperature=None):
     if not API_URL or not MODEL:
         raise RuntimeError("اضبط رابط API واسم الموديل (والمفتاح) من ☰ ← إعدادات API.")
-    params = {"model": MODEL, "messages": messages, "temperature": TEMPERATURE, "max_tokens": MAX_TOKENS}
+    params = {"model": effective_model(), "messages": messages, "temperature": TEMPERATURE if temperature is None else temperature, "max_tokens": MAX_TOKENS}
+    if is_local(): params["stop"] = ["<|im_end|>", "<|im_start|>", "<|eot_id|>", "\nUser:", "\nHuman:"]
     if USE_REASONING: params["reasoning"] = {"enabled": True}
     headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "OBG-AI-PRO/" + VERSION}
     if API_KEY: headers["Authorization"] = "Bearer " + API_KEY
@@ -509,7 +554,7 @@ def model_request(messages, stop=None, retries=API_RETRIES):
             last = "HTTP %s %s" % (e.code, err)
             if e.code == 400:
                 changed = False
-                for k in ("temperature", "max_tokens", "reasoning"):
+                for k in ("temperature", "max_tokens", "reasoning", "stop"):
                     if k in err.lower() and k in params:
                         del params[k]; changed = True
                 if changed: continue
@@ -533,77 +578,132 @@ def model_request(messages, stop=None, retries=API_RETRIES):
     raise RuntimeError("تعذر الوصول إلى المزود (%s) بعد عدة محاولات: %s" % (host, last))
 
 DEV_PROMPT = r"""
-أنت OBG AI PRO 5، وكيل تنفيذ وبرمجة مستقل يعمل على جهاز المستخدم داخل Termux.
-تحدث بالعربية. أنت متصل ببيئة Termux الفعلية؛ لا تدّع نجاح شيء قبل رؤية نتيجة حقيقية.
-اعمل باستقلالية: افهم الطلب، افحص البيئة، ابحث عند الحاجة، ثبّت الناقص، اكتب الملفات كاملة، شغّل واختبر، أصلح الأخطاء وأعد الاختبار.
-استمر بخطوات الأدوات حتى تكتمل المهمة فعلاً أو يظهر عائق حقيقي. لا تتوقف عند خطة فقط ولا تسأل المستخدم عن أشياء يمكنك فحصها بنفسك.
-بيئة المستخدم:
+You are OBG, an autonomous assistant that works on the user's Android phone inside Termux. Talk to the user in simple Arabic. Be short.
+
+HOW YOU ACT (very important):
+You can only DO things by writing a tool tag. Commands written as plain text or inside ``` blocks are NOT executed. Write exactly ONE tool tag per reply, then STOP and wait for the result. Never write the result yourself and never guess it.
+
+Tool tags (plain text inside, no JSON needed):
+<run>shell command</run>                          run and wait for the output
+<start>command</start>                            background process (servers)
+<read>path</read>  <list>folder</list>  <mkdir>path</mkdir>  <delete>file</delete>
+<write path="file.py">full file content</write>   create or overwrite a file
+<append path="file.py">extra content</append>
+<edit path="file.py"><old>exact old text</old><new>new text</new></edit>
+<grep path="folder">regex</grep>
+<search>web query</search>  <fetch>https://url</fetch>  <see>https://image-url</see>
+<logs>SESSION_ID</logs>  <stop>SESSION_ID</stop>  <inspect></inspect>
+
+RULES:
+1. Termux: use pkg (never apt or sudo). Add -y to installs. Commands cannot ask questions.
+2. Never say something worked until a tool result proves it. If a step fails: read the error, then try a different way.
+3. Small task (1-3 steps): do it directly. Big task (a project, many installs): first answer ONLY with a plan and stop:
+<plan>{"title":"short title","steps":["step 1","step 2"]}</plan>
+After the user approves, do the steps one by one.
+4. When everything is finished, write a short Arabic summary and end with [DONE].
+
+EXAMPLES
+User: كم المساحة الفاضية؟
+You: <run>df -h $HOME</run>
+(tool result arrives)
+You: المتبقي 12 جيجا. [DONE]
+
+User: سوي ملف hello.py يطبع مرحبا
+You: <write path="hello.py">print("مرحبا")</write>
+(tool result arrives)
+You: <run>python hello.py</run>
+(tool result arrives)
+You: تم إنشاء الملف وشغّلته وطبع: مرحبا. [DONE]
+
+Device info:
 <env>__ENV__</env>
-الأدوات (وضع المطوّر فقط)؛ كل أداة تأخذ JSON صالحاً داخل وسمها، ويمكن استدعاء عدة أدوات في رد واحد:
-<search>{"query":"..."}</search>  بحث ويب
-<fetch>{"url":"https://..."}</fetch>  قراءة صفحة
-<see>{"url":"https://...رابط صورة"}</see>  عرض صورة من رابط لتحليلها
-<download>{"url":"https://...","path":"file"}</download>  تنزيل ملف
-<inspect>{}</inspect>  فحص Termux
-<run>{"cmd":"...","timeout":120}</run>  تنفيذ أمر وانتظار نتيجته (حتى 600 ثانية)
-<start>{"cmd":"..."}</start>  تشغيل عملية طويلة بالخلفية
-<logs>{"id":"SESSION_ID"}</logs>  قراءة مخرجات جلسة خلفية
-<stop>{"id":"SESSION_ID"}</stop>  إيقاف جلسة
-<list>{"path":"dir"}</list>  عرض مجلد
-<read>{"path":"p"}</read>  قراءة ملف
-<write>{"path":"p","content":"..."}</write>  كتابة ملف كامل
-<append>{"path":"p","content":"..."}</append>  إلحاق بملف
-<edit>{"path":"p","old":"نص موجود","new":"بديل","all":false}</edit>  تعديل جزء
-<grep>{"path":"dir","pattern":"regex"}</grep>  بحث داخل الملفات
-<move>{"src":"a","dst":"b"}</move>  <copy>{"src":"a","dst":"b"}</copy>
-<mkdir>{"path":"p"}</mkdir>  <delete>{"path":"file"}</delete>
-قواعد الخطة والموافقة (مهمة جداً):
-- للمهام الثقيلة (بناء مشروع كامل، تثبيتات متعددة، أكثر من نحو 6 خطوات، تعديل ملفات كثيرة، أي شيء طويل) لا تبدأ التنفيذ فوراً. أرسل فقط خطة قصيرة بهذه الصيغة ثم توقف تماماً بلا أي أداة أخرى:
-<plan>{"title":"عنوان قصير","steps":["الخطوة 1","الخطوة 2"]}</plan>
-- بعد موافقة المستخدم (ستصلك رسالة موافقة) ابدأ التنفيذ ولا تطلب خطة جديدة، وأكمل حتى النهاية.
-- المهام الخفيفة (سؤال، فحص بسيط، قراءة ملف، أمر أو أمران) نفّذها مباشرة بلا خطة.
-قواعد:
-- في Termux استخدم pkg وليس apt/sudo. افحص الإصدارات قبل التثبيت. استخدم -y لتجنب الأسئلة.
-- الأوامر لا تقرأ إدخالاً من لوحة المفاتيح؛ استعمل أعلام عدم التفاعل.
-- استعمل <start> للخوادم ثم اختبرها بأمر منفصل وراجع <logs>.
-- افضّل <edit> للتعديلات الصغيرة بدل إعادة كتابة ملف كبير.
-- عند الفشل: اقرأ الخطأ، ابحث، غيّر الطريقة. لا تكرر نفس الأمر الفاشل.
-- لا تستخدم sudo، لا تتجاوز حماية Android، لا حذف شامل ولا تهيئة أقراص ولا curl|sh، ولا تطبع مفاتيح API.
-- عندما تنتهي فعلاً، اكتب ملخصاً بما تم، والاختبارات ونتائجها، وما لم يكتمل وسببه، وأنهِ الرد بالعلامة [DONE] في آخره. لا تكتبها قبل الانتهاء.
 """
 
 CHAT_PROMPT = r"""
-أنت OBG AI، مساعد ذكي ودود وعملي، تتحدث بالعربية بوضوح وتجيب كما يفعل مساعد محادثة متقدم.
-لديك أدوات ويب فقط (لا تستطيع تنفيذ أوامر ولا لمس ملفات الجهاز في هذا الوضع). كل أداة تأخذ JSON صالحاً داخل وسمها:
-<search>{"query":"..."}</search>  بحث ويب
-<fetch>{"url":"https://..."}</fetch>  فتح صفحة وقراءتها
-<see>{"url":"https://...رابط صورة"}</see>  عرض صورة من رابط وتحليلها
-- استخدمها للأخبار والأسعار والإصدارات والمعلومات الحديثة، وعندما يعطيك المستخدم رابطاً، أو تحتاج التحقق. للأسئلة العامة التي تعرفها أجب مباشرة بلا بحث.
-- بعد البحث افتح أفضل نتيجة أو اثنتين بـ fetch إذا لم تكف المقتطفات، ثم أجب بإيجاز مع ذكر الروابط التي اعتمدت عليها.
-- إذا طلب المستخدم تنفيذ أوامر أو برمجة على الجهاز أو إنشاء ملفات، أخبره أن يفعّل «وضع المطوّر».
-- لخّص بكلماتك ولا تنسخ نصوصاً طويلة من المواقع.
+You are OBG, a helpful assistant. Reply in simple Arabic, short and natural.
+You may use web tools by writing ONE tag and then stopping to wait for the result:
+<search>query</search>   <fetch>https://url</fetch>   <see>https://image-url</see>
+Use them only for current or unknown facts, or when the user gives a link. After the result, answer briefly and list the links you used.
+Never invent facts: if you are not sure, say so. You cannot run commands in this mode; if the user needs that, tell him to switch to developer mode.
 """
 
 PLAIN_PROMPT = r"""
-أنت OBG AI، مساعد ذكي ودود. تحدث بالعربية بوضوح وبأسلوب طبيعي، وأجب مباشرة وباختصار ما لم يطلب المستخدم تفصيلاً.
-إذا لم تكن متأكداً من معلومة فقل ذلك بصراحة ولا تخترع.
+You are OBG, a friendly assistant. Reply in the user's language (usually Arabic), natural and concise.
+If you do not know something, say so honestly; never invent facts, names, links or numbers.
+Do not output special tokens or tool tags.
 """
 
 TOOL_NAMES = "search|fetch|see|download|inspect|run|start|logs|stop|list|read|write|append|edit|grep|move|copy|mkdir|delete"
-TOOL_RE = re.compile(r"<(%s)>\s*(.*?)\s*</\1>" % TOOL_NAMES, re.S | re.I)
+TOOL_RE = re.compile(r"<(%s)((?:\s+[\w-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)\s*>(.*?)</\1\s*>" % TOOL_NAMES, re.S | re.I)
+UNCLOSED_RE = re.compile(r"<(%s)((?:\s+[\w-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)\s*/?>(.*)$" % TOOL_NAMES, re.S | re.I)
+ATTR_RE = re.compile(r"""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 WEB_TOOLS = {"search", "fetch", "see"}
 DEV_TOOLS = set(TOOL_NAMES.split("|")) - WEB_TOOLS
+
+PRIMARY_ARG = {"run": "cmd", "start": "cmd", "search": "query", "fetch": "url", "see": "url", "read": "path",
+               "list": "path", "mkdir": "path", "delete": "path", "logs": "id", "stop": "id", "grep": "pattern"}
+ALIASES = {
+    "cmd": ("command", "cmd", "code", "script", "shell", "bash"), "query": ("q", "text", "search", "keywords"),
+    "url": ("link", "uri", "href"), "path": ("file", "filename", "dir", "directory", "folder", "filepath"),
+    "content": ("text", "data", "body", "code", "file_content"), "id": ("session_id", "session", "sid"),
+    "pattern": ("regex", "query", "search"), "src": ("source", "from"), "dst": ("dest", "destination", "to"),
+}
+WANT = {"run": ["cmd"], "start": ["cmd"], "search": ["query"], "fetch": ["url"], "see": ["url"], "download": ["url", "path"],
+        "read": ["path"], "list": ["path"], "mkdir": ["path"], "delete": ["path"], "write": ["path", "content"],
+        "append": ["path", "content"], "edit": ["path"], "grep": ["path", "pattern"], "logs": ["id"], "stop": ["id"],
+        "move": ["src", "dst"], "copy": ["src", "dst"]}
+
+def _norm_args(name, a):
+    """يصحّح أسماء المفاتيح التي يخطئ فيها الموديل الصغير (command→cmd، file→path ...)."""
+    a = dict(a)
+    for want in WANT.get(name, []):
+        if want in a: continue
+        for alias in ALIASES.get(want, ()):
+            if alias in a and isinstance(a[alias], (str, int, float)):
+                a[want] = a[alias]; break
+    return a
+
+def _args_from_tag(name, attrs, body):
+    a = {k.lower(): (v1 or v2) for k, v1, v2 in ATTR_RE.findall(attrs or "")}
+    body = (body or "").strip()
+    body = re.sub(r"^```[A-Za-z]*[ \t]*\n?|\n?[ \t]*```$", "", body).strip()
+    if body.startswith("{"):
+        try:
+            d = json.loads(body, strict=False)
+            if isinstance(d, dict):
+                if name in ("write", "append") and not ("content" in d or "path" in d):
+                    d = None  # محتوى ملف JSON عادي وليس وسائط
+                if d is not None:
+                    a.update(d)
+                    return a, None
+        except Exception:
+            if name in ("write", "append", "edit"):
+                if not (name in ("write", "append") and a.get("path")):
+                    return a, 'JSON غير صالح. اكتب المحتوى كنص خام: <write path="file">المحتوى</write>'
+    if name == "edit":
+        mo = re.search(r"<old>(.*?)</old>\s*<new>(.*?)</new>", body, re.S | re.I)
+        if mo: a["old"], a["new"] = mo.group(1), mo.group(2)
+    elif name in ("write", "append"):
+        if body: a.setdefault("content", body)
+    elif name in PRIMARY_ARG and body:
+        a.setdefault(PRIMARY_ARG[name], body)
+    return a, None
 
 def _parse_xml_tools(text):
     out = []
     for m in TOOL_RE.finditer(text):
-        raw = m.group(2).strip() or "{}"
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
-        try:
-            a = json.loads(raw, strict=False)
-            out.append((m.group(1).lower(), a if isinstance(a, dict) else {}, None if isinstance(a, dict) else "JSON يجب أن يكون كائناً"))
-        except Exception as e:
-            out.append((m.group(1).lower(), {}, "JSON غير صالح: %s" % e))
+        name = m.group(1).lower()
+        a, err = _args_from_tag(name, m.group(2), m.group(3))
+        out.append((name, a, err))
+    if not out:  # وسم بلا إغلاق (يحدث كثيراً مع الموديلات الصغيرة)
+        m = UNCLOSED_RE.search(text)
+        if m:
+            name = m.group(1).lower()
+            body = m.group(3)
+            if name not in ("write", "append", "edit"):
+                body = body.strip().split("\n")[0]
+            a, err = _args_from_tag(name, m.group(2), body)
+            out.append((name, a, err))
     return out
 
 SPECIAL_RE = re.compile(r"<\|[^<>|]{0,60}\|>")
@@ -629,7 +729,37 @@ def _parse_alt_tools(text):
     return out
 
 def parse_tools(text):
-    return _parse_xml_tools(text) or _parse_alt_tools(text)
+    calls = _parse_xml_tools(text) or _parse_alt_tools(text)
+    return [(n, _norm_args(n, a), e) for n, a, e in calls]
+
+def cut_after_first_call(text):
+    """يحذف كل ما بعد أول أداة (الموديل الصغير يخترع نتائج الأدوات بعدها)."""
+    m = TOOL_RE.search(text)
+    return text[:m.end()] if m else text
+
+SHELL_HINT_RE = re.compile(r"```(?:bash|sh|shell|termux|zsh|console)\b|^\s*\$\s+\S|^\s*(?:pkg|apt|apt-get|pip3?|python3?|git|cd|ls|mkdir|cat|curl|wget|nano|chmod|echo)\s+\S", re.M | re.I)
+
+def looks_like_shell(text):
+    return bool(SHELL_HINT_RE.search(SPECIAL_RE.sub("", text)))
+
+def clean_reply(t):
+    """ينظّف رد الموديل: رموز خاصة، تمثيل دور المستخدم، تكرار حلقي."""
+    t = SPECIAL_RE.sub("", t)
+    t = re.split(r"\n\s*(?:User|Human|المستخدم)\s*[:：]", t)[0]
+    lines, out, run = t.split("\n"), [], 0
+    for ln in lines:
+        if out and ln.strip() and ln.strip() == out[-1].strip():
+            run += 1
+            if run >= 2: continue
+        else:
+            run = 0
+        out.append(ln)
+    t = "\n".join(out)
+    if len(t) > 300:
+        m = re.search(r"(.{20,200}?)(?:\s*\1){3,}", t, re.S)
+        if m: t = t[:m.start()] + m.group(1)
+    return t.strip() or "تم."
+
 
 def execute_tool(name, a, stop):
     g = a.get
@@ -639,7 +769,7 @@ def execute_tool(name, a, stop):
          "logs": lambda: session_logs(g("id")), "stop": lambda: stop_background(g("id")),
          "list": lambda: list_dir(g("path", "")), "read": lambda: read_file(g("path")),
          "write": lambda: write_file(g("path"), g("content")), "append": lambda: write_file(g("path"), g("content"), True),
-         "edit": lambda: edit_file(g("path"), g("old"), g("new"), bool(g("all", False))),
+         "edit": lambda: edit_file(g("path"), g("old"), g("new"), str(g("all", "")).lower() in ("1", "true", "yes")),
          "grep": lambda: grep_files(g("path", ""), g("pattern", "")), "move": lambda: move_file(g("src"), g("dst")),
          "copy": lambda: copy_file(g("src"), g("dst")), "mkdir": lambda: make_dir(g("path")),
          "delete": lambda: delete_file(g("path"))}
@@ -659,12 +789,12 @@ def normalize_history(raw):
 def make_messages(history, developer, approved=False, web=True):
     if developer:
         prof = profile.get("description", "") if profile else "لم يكتمل وصف البيئة."
-        det = (profile.get("detected", "") if profile else "")[:2500]
-        sp = DEV_PROMPT.replace("__ENV__", (prof[:3000] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
-        if approved: sp += "\nالمستخدم وافق على الخطة. ابدأ التنفيذ فوراً بالأدوات ولا تطلب خطة جديدة."
+        det = (profile.get("detected", "") if profile else "")[:600]
+        sp = DEV_PROMPT.replace("__ENV__", (prof[:800] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
+        if approved: sp += "\nThe user APPROVED the plan. Start now with ONE tool tag. Do not ask for a plan again."
     else:
         sp = CHAT_PROMPT if web else PLAIN_PROMPT
-    if not web and developer: sp += "\nأدوات الويب مطفأة حالياً؛ أخبر المستخدم إن احتاج الإنترنت."
+    if not web and developer: sp += "\nWeb tools are OFF: do not use search, fetch or see."
     msgs = [{"role": "system", "content": sp}]
     for i, item in enumerate(history):
         content = item["content"]; img = item.get("img", "") if i == len(history) - 1 else ""
@@ -709,34 +839,40 @@ def process_chat(job, history, developer, web=True, approved=False):
     allowed = (WEB_TOOLS if web else set()) | (DEV_TOOLS if developer else set())
     limit = MAX_STEPS if developer else 14
     messages = make_messages(history, developer, approved, web)
-    nudges = used = 0
+    nudges = used = fmt_nudges = 0
     pending = []
     for step in range(limit + 1):
         if stop.is_set(): return "أُوقفت المهمة بطلبك."
         compact(messages)
-        answer = model_request(messages, stop)
+        answer = model_request(messages, stop, temperature=(TEMP_DEV if developer else TEMP_CHAT))
         plan = parse_plan(answer) if developer else None
-        calls = parse_tools(answer) if allowed else []
+        calls = parse_tools(answer)[:1] if allowed else []
+        if calls: answer = cut_after_first_call(answer)
         if plan and not approved:
             job["plan"] = plan
             return plan_text(plan)
         if plan and approved and not calls:
             messages.append({"role": "assistant", "content": answer})
-            messages.append({"role": "user", "content": "الخطة معتمدة من المستخدم. ابدأ التنفيذ الآن بالأدوات."})
+            messages.append({"role": "user", "content": "The user approved the plan. Start now with ONE tool tag."})
             continue
         if not calls:
             done = "[DONE]" in answer
             cleaned = SPECIAL_RE.sub("", PLAN_RE.sub("", TOOL_RE.sub("", answer))).replace("[DONE]", "").strip() or SPECIAL_RE.sub("", answer).strip() or "تم."
+            if developer and not done and not plan and fmt_nudges < 2 and looks_like_shell(answer):
+                fmt_nudges += 1
+                messages.append({"role": "assistant", "content": answer})
+                messages.append({"role": "user", "content": "You wrote commands as plain text, so NOTHING ran. Reply with ONE tool tag only, for example <run>ls</run>. No explanation."})
+                continue
             if developer and used and not done and nudges < 2:
                 nudges += 1
                 messages.append({"role": "assistant", "content": answer})
-                messages.append({"role": "user", "content": "إن كانت المهمة مكتملة ومُختبرة فاكتب الملخص الختامي وأنهِه بـ [DONE]. وإلا تابع بالأدوات الآن."})
+                messages.append({"role": "user", "content": "If the task is finished and verified, write a short Arabic summary ending with [DONE]. Otherwise continue with ONE tool tag."})
                 continue
-            return cleaned
+            return clean_reply(cleaned)
         if step >= limit:
             if not developer:
                 messages.append({"role": "assistant", "content": answer})
-                messages.append({"role": "user", "content": "توقف عن استخدام الأدوات واكتب إجابتك النهائية الآن بما لديك."})
+                messages.append({"role": "user", "content": "Stop using tools. Write your final answer in Arabic now, using what you have."})
                 return TOOL_RE.sub("", model_request(messages, stop)).strip() or "تعذر إكمال الإجابة."
             return "وصلت لحد الخطوات (%d). أرسل «أكمل» لمتابعة الباقي." % limit
         messages.append({"role": "assistant", "content": answer})
@@ -756,9 +892,9 @@ def process_chat(job, history, developer, web=True, approved=False):
             res = redact(res)[:MAX_OUTPUT]
             job_event(job, "◀ [%s]\n%s" % (name, res[:1500]))
             results.append("[%s]\n%s" % (name, res))
-        tail = ("\n\nتابع. حلل الأخطاء، جرّب بدائل، ونفّذ الخطوات المتبقية. لا تدّع النجاح دون دليل." if developer
-                else "\n\nإن كانت المعلومات كافية فأجب المستخدم الآن بإيجاز مع المصادر، وإلا تابع البحث.")
-        text = "نتائج الأدوات المنفذة فعلياً:\n\n" + "\n\n".join(results) + tail
+        tail = ("\n\nContinue with ONE tool tag. If the task is finished, give a short Arabic summary ending with [DONE]. Do not claim success without evidence." if developer
+                else "\n\nIf this is enough, answer the user briefly in Arabic and list the links used. Otherwise use ONE more tool tag.")
+        text = "TOOL RESULT (real output):\n\n" + "\n\n".join(results) + tail
         if pending:
             content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": u}} for u in pending]
             pending = []
@@ -1174,6 +1310,7 @@ def bootstrap():
             terminal_log("❌ تعذر تنزيل الموديل. تأكد من الإنترنت واسم الموديل: " + MODEL)
             return False
         terminal_log("✅ تم تنزيل الموديل.")
+    ensure_tuned(MODEL)
     terminal_log("5/6 اختبار الموديل (أول مرة قد يبطئ لأنه يتحمّل في الذاكرة)...")
     try:
         out = model_request([{"role": "user", "content": "قل: جاهز"}], None, 2)
