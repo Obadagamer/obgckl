@@ -1,10 +1,40 @@
 #!/usr/bin/env python3
 # OBG AI LOCAL - تشغيل واحد: يحدّث الحزم، يثبّت Ollama والموديل، يختبره، ثم يفتح الواجهة | موديل محلي بلا إنترنت أو رصيد
-import os, sys, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib
+import os, sys, re, json, time, uuid, signal, threading, subprocess, shutil, base64, contextlib, platform
+import socket as socket_mod
 import urllib.parse, urllib.request, urllib.error, html
 from pathlib import Path
 from html.parser import HTMLParser
-from flask import Flask, request, jsonify, Response
+try:
+    from flask import Flask, request, jsonify, Response
+except ImportError:
+    print("[OBG] Installing Flask...", flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "flask"])
+    from flask import Flask, request, jsonify, Response
+
+IS_WIN = os.name == "nt"
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or os.path.exists("/data/data/com.termux")
+for _st in (sys.stdout, sys.stderr):  # كونسول ويندوز القديم ينهار مع العربية/الإيموجي بدون هذا
+    try: _st.reconfigure(encoding="utf-8", errors="replace")
+    except Exception: pass
+
+def atomic_write(path, text, mode=None):
+    """كتابة آمنة ضد انقطاع الكهرباء: ملف مؤقت ثم استبدال، مع نسخة .bak من القديم."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    if mode is not None:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    else:
+        f = open(str(tmp), "w", encoding="utf-8")
+    with f:
+        f.write(text); f.flush()
+        try: os.fsync(f.fileno())
+        except OSError: pass
+    if path.exists():
+        try: shutil.copy2(str(path), str(path) + ".bak")
+        except OSError: pass
+    os.replace(str(tmp), str(path))
 
 APP_NAME = "OBG AI LOCAL"
 def _env(*names, default=""):
@@ -20,7 +50,7 @@ MAX_TOKENS = int(os.environ.get("OBG_MAX_TOKENS", "2048"))  # حد طول الر
 TEMPERATURE = float(os.environ.get("OBG_TEMPERATURE", "0.4"))
 TEMP_CHAT = float(os.environ.get("OBG_TEMP_CHAT", "0.4"))   # حرارة المحادثة (أقل = هلوسة أقل)
 TEMP_DEV = float(os.environ.get("OBG_TEMP_DEV", "0.15"))    # حرارة وضع المطوّر
-NUM_CTX = int(os.environ.get("OBG_NUM_CTX", "4096"))        # حجم السياق للموديل المضبوط
+NUM_CTX = int(os.environ.get("OBG_NUM_CTX", "4096" if IS_TERMUX else "8192"))        # حجم السياق للموديل المضبوط
 TUNE = os.environ.get("OBG_TUNE", "1") == "1"               # ضبط الموديل تلقائياً (Modelfile)
 REQ_TIMEOUT = int(os.environ.get("OBG_TIMEOUT", "600"))  # مهلة انتظار رد الموديل بالثواني
 USE_REASONING = os.environ.get("OBG_REASONING", "0") == "1"  # خاص ببعض المزودين مثل OpenRouter
@@ -30,16 +60,21 @@ HOME = Path.home().resolve()
 WORK_DIR = Path(os.environ.get("OBG_WORK_DIR", str(HOME / "obg_workspace"))).expanduser().resolve()
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = WORK_DIR / "obg_terminal.log"
+try:
+    if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2_000_000:
+        os.replace(str(LOG_PATH), str(LOG_PATH) + ".old")
+except OSError:
+    pass
 PROFILE_PATH = WORK_DIR / "environment_profile.json"
 CONFIG_PATH = WORK_DIR / "config_local.json"
 LEGACY_CONFIG = WORK_DIR / "config_local_unused.json"
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "6.2"
+VERSION = "6.3"
 UPDATE_URL = _env("OBG_UPDATE_URL", default="https://raw.githubusercontent.com/Obadagamer/obgckl/main/obg_local.py")
 
 def load_config():
     global API_KEY, API_URL, MODEL, UPDATE_URL
-    for p in (CONFIG_PATH, LEGACY_CONFIG):
+    for p in (CONFIG_PATH, Path(str(CONFIG_PATH) + ".bak"), LEGACY_CONFIG):
         try:
             if p.exists():
                 c = json.loads(p.read_text(encoding="utf-8"))
@@ -67,11 +102,7 @@ def save_config(key, url, model, update_url=""):
     if url: API_URL = url
     if model: MODEL = model
     if update_url: UPDATE_URL = update_url
-    fd = os.open(str(CONFIG_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"api_key": API_KEY, "api_url": API_URL, "model": MODEL, "update_url": UPDATE_URL}, f, ensure_ascii=False)
-    try: os.chmod(str(CONFIG_PATH), 0o600)
-    except OSError: pass
+    atomic_write(CONFIG_PATH, json.dumps({"api_key": API_KEY, "api_url": API_URL, "model": MODEL, "update_url": UPDATE_URL}, ensure_ascii=False), 0o600)
 
 load_config()
 MAX_BODY = 14 * 1024 * 1024
@@ -147,6 +178,13 @@ def allowed_path(raw):
     return p
 
 def kill_proc(proc):
+    if IS_WIN:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except Exception:
@@ -164,25 +202,43 @@ def clean_html(s):
     return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", s))).strip()
 
 def environment_report():
-    cmds = [("النظام", "uname -a"), ("Python", "python --version"), ("Termux", "termux-info 2>/dev/null | head -30"),
-            ("الحزم", "pkg list-installed 2>/dev/null | head -150"), ("المساحة", "df -h $HOME"), ("المجلد", "pwd")]
-    parts = []
-    for label, cmd in cmds:
-        try:
-            r = subprocess.run([SHELL, "-lc", cmd], cwd=str(HOME), capture_output=True, text=True,
-                               timeout=20, stdin=subprocess.DEVNULL)
-            out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
-            parts.append("## %s\n%s" % (label, out[:3500] or "غير متاح"))
-        except Exception as e:
-            parts.append("## %s\n%s" % (label, e))
+    parts = ["## System\n%s | Python %s" % (platform.platform(), platform.python_version())]
+    try:
+        du = shutil.disk_usage(str(HOME))
+        parts.append("## Disk\nfree %.1f GB of %.1f GB" % (du.free / 1e9, du.total / 1e9))
+    except Exception:
+        pass
+    names = ("python", "pip", "git", "node", "ollama", "curl", "pkg", "winget", "apt")
+    parts.append("## Tools\n" + "\n".join("%s: %s" % (n, shutil.which(n) or "-") for n in names))
+    parts.append("## Shell\n%s" % ("Windows cmd.exe" if IS_WIN else SHELL))
+    parts.append("## Home\n%s" % HOME)
     return "\n\n".join(parts)
+
+def platform_info():
+    if IS_WIN:
+        return ("the user's Windows PC (commands run in cmd.exe)",
+                "Windows: install with winget or pip (never sudo). Use Windows commands (dir, type, copy), not Linux ones. Add -y or --silent to installs.")
+    if IS_TERMUX:
+        return ("the user's Android phone inside Termux", "Termux: use pkg (never apt or sudo). Add -y to installs.")
+    return ("the user's Linux computer", "Linux: never use sudo; prefer pip or user-level tools. Add -y to installs.")
+
+def find_ollama():
+    exe = shutil.which('ollama')
+    if exe: return exe
+    if IS_WIN:  # بعد التثبيت لا يُحدَّث PATH حتى تُعاد فتح الطرفية
+        for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"), r"C:\Program Files"):
+            if not base: continue
+            for rel in ("Programs/Ollama/ollama.exe", "Ollama/ollama.exe"):
+                p = Path(base) / rel
+                if p.exists(): return str(p)
+    return None
 
 def save_profile(text):
     global profile
     profile = {"description": str(text or "")[:4000], "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                "detected": environment_report()}
     try:
-        PROFILE_PATH.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write(PROFILE_PATH, json.dumps(profile, ensure_ascii=False, indent=2))
     except OSError:
         pass
     terminal_log("تم حفظ بيئة العمل وفحص Termux.")
@@ -271,7 +327,10 @@ def command_guard(command):
     bad = [r"(^|[;&|\s])rm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(/|~|\$HOME|\"\$HOME\")(\s|$|/\*)",
            r"(^|[;&|\s])mkfs(\.|\s)", r"(^|[;&|\s])dd\s+if=", r"(^|[;&|\s])(reboot|shutdown|poweroff)(\s|$)",
            r"(^|[;&|\s])su(\s|$)", r":\(\)\s*\{", r">\s*/dev/(sd|mmcblk|block)", r"chmod\s+-R\s+777\s+/",
-           r"curl[^\n|]*\|\s*(sudo\s+)?(bash|sh)", r"wget[^\n|]*\|\s*(sudo\s+)?(bash|sh)"]
+           r"curl[^\n|]*\|\s*(sudo\s+)?(bash|sh)", r"wget[^\n|]*\|\s*(sudo\s+)?(bash|sh)",
+           r"(^|[;&|\s])format\s+[a-z]:", r"(^|[;&|\s])(del|erase)\s+/[sfq][^\n]*[a-z]:\\",
+           r"(^|[;&|\s])(rd|rmdir)\s+/s[^\n]*[a-z]:\\", r"remove-item[^\n]*-recurse[^\n]*([a-z]:\\|\$env:userprofile|~)", r"remove-item[^\n]*([a-z]:\\|\$env:userprofile|~)[^\n]*-recurse",
+           r"(^|[;&|\s])diskpart(\s|$)", r"reg\s+delete\s+hk", r"(^|[;&|\s])(restart-computer|stop-computer)(\s|$)"]
     if any(re.search(p, c, re.I) for p in bad):
         return "رُفض الأمر لأنه قد يمسح النظام أو يسبب ضرراً واسعاً. استخدم بديلاً أضيق أو نفّذه يدوياً."
     return None
@@ -292,10 +351,12 @@ def stream_process(proc, bucket, done, label):
         done.set()
 
 def spawn(command):
-    env = {**os.environ, "OBG_WORK_DIR": str(WORK_DIR), "DEBIAN_FRONTEND": "noninteractive", "PYTHONUNBUFFERED": "1"}
-    return subprocess.Popen([SHELL, "-lc", command], cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, text=True, errors="replace", bufsize=1, env=env,
-                            start_new_session=True)
+    env = {**os.environ, "OBG_WORK_DIR": str(WORK_DIR), "DEBIAN_FRONTEND": "noninteractive", "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+    kw = dict(cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+              text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+    if IS_WIN:
+        return subprocess.Popen(command, shell=True, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0), **kw)
+    return subprocess.Popen([SHELL, "-lc", command], start_new_session=True, **kw)
 
 def run_command(command, timeout=120, stop=None):
     command = str(command or "").strip()
@@ -452,7 +513,7 @@ def ensure_ollama():
     """يشغّل خادم Ollama إن كان مطفياً (محلياً فقط)."""
     if ollama_alive(): return True
     if (urllib.parse.urlparse(API_URL).hostname or "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"): return False
-    exe = shutil.which("ollama")
+    exe = find_ollama()
     if not exe:
         terminal_log("Ollama غير مثبت. نفّذ: pkg install ollama")
         return False
@@ -465,7 +526,7 @@ def ensure_ollama():
                          ("OLLAMA_MAX_LOADED_MODELS", "1"), ("OLLAMA_KEEP_ALIVE", "5m")):
                 env.setdefault(k, v)
             lf = open(str(WORK_DIR / "ollama.log"), "ab")
-            subprocess.Popen([exe, "serve"], stdout=lf, stderr=lf, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+            subprocess.Popen([exe, "serve"], stdout=lf, stderr=lf, stdin=subprocess.DEVNULL, env=env, **({"creationflags": 0x08000000} if IS_WIN else {"start_new_session": True}))
         except Exception as e:
             terminal_log("تعذر تشغيل Ollama: %s" % e)
             return False
@@ -501,7 +562,7 @@ def ensure_tuned(base):
     if base in TUNED: return TUNED[base]
     with _tune_lock:
         if base in TUNED: return TUNED[base]
-        exe = shutil.which("ollama")
+        exe = find_ollama()
         if not exe or not model_installed(base)[0]: return None  # لا نخزّن النتيجة لنعيد المحاولة لاحقاً
         name = tuned_name(base)
         if model_installed(name)[0]:
@@ -511,7 +572,7 @@ def ensure_tuned(base):
         try:
             mf.write_text("FROM %s\nPARAMETER num_ctx %d\nPARAMETER temperature 0.4\nPARAMETER top_p 0.9\nPARAMETER repeat_penalty 1.15\nPARAMETER num_predict 1536\n" % (base, NUM_CTX), encoding="utf-8")
             terminal_log("ضبط الموديل (سياق %d، تكرار أقل)..." % NUM_CTX)
-            r = subprocess.run([exe, "create", name, "-f", str(mf)], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+            r = subprocess.run([exe, "create", name, "-f", str(mf)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, stdin=subprocess.DEVNULL)
             if r.returncode == 0 and model_installed(name)[0]:
                 TUNED[base] = name
                 terminal_log("✅ تم ضبط الموديل: " + name)
@@ -578,7 +639,7 @@ def model_request(messages, stop=None, retries=API_RETRIES, temperature=None):
     raise RuntimeError("تعذر الوصول إلى المزود (%s) بعد عدة محاولات: %s" % (host, last))
 
 DEV_PROMPT = r"""
-You are OBG, an autonomous assistant that works on the user's Android phone inside Termux. Talk to the user in simple Arabic. Be short.
+You are OBG, an autonomous assistant that works on __PLATFORM__. Talk to the user in simple Arabic. Be short.
 
 HOW YOU ACT (very important):
 You can only DO things by writing a tool tag. Commands written as plain text or inside ``` blocks are NOT executed. Write exactly ONE tool tag per reply, then STOP and wait for the result. Never write the result yourself and never guess it.
@@ -595,7 +656,7 @@ Tool tags (plain text inside, no JSON needed):
 <logs>SESSION_ID</logs>  <stop>SESSION_ID</stop>  <inspect></inspect>
 
 RULES:
-1. Termux: use pkg (never apt or sudo). Add -y to installs. Commands cannot ask questions.
+1. __PKG_RULE__ Commands cannot ask questions.
 2. Never say something worked until a tool result proves it. If a step fails: read the error, then try a different way.
 3. Small task (1-3 steps): do it directly. Big task (a project, many installs): first answer ONLY with a plan and stop:
 <plan>{"title":"short title","steps":["step 1","step 2"]}</plan>
@@ -603,10 +664,10 @@ After the user approves, do the steps one by one.
 4. When everything is finished, write a short Arabic summary and end with [DONE].
 
 EXAMPLES
-User: كم المساحة الفاضية؟
-You: <run>df -h $HOME</run>
+User: ما إصدار بايثون عندي؟
+You: <run>python --version</run>
 (tool result arrives)
-You: المتبقي 12 جيجا. [DONE]
+You: الإصدار 3.12. [DONE]
 
 User: سوي ملف hello.py يطبع مرحبا
 You: <write path="hello.py">print("مرحبا")</write>
@@ -790,7 +851,7 @@ def make_messages(history, developer, approved=False, web=True):
     if developer:
         prof = profile.get("description", "") if profile else "لم يكتمل وصف البيئة."
         det = (profile.get("detected", "") if profile else "")[:600]
-        sp = DEV_PROMPT.replace("__ENV__", (prof[:800] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
+        sp = DEV_PROMPT.replace("__PLATFORM__", platform_info()[0]).replace("__PKG_RULE__", platform_info()[1]).replace("__ENV__", (prof[:800] + "\n" + det).strip()) + "\n\ndeveloper_mode=True"
         if approved: sp += "\nThe user APPROVED the plan. Start now with ONE tool tag. Do not ask for a plan again."
     else:
         sp = CHAT_PROMPT if web else PLAIN_PROMPT
@@ -1029,7 +1090,7 @@ def do_update():
     me = Path(__file__).resolve()
     if (APP_DIR / ".git").exists() and shutil.which("git"):
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        r = subprocess.run(["git", "-C", str(APP_DIR), "pull", "--ff-only"], capture_output=True, text=True,
+        r = subprocess.run(["git", "-C", str(APP_DIR), "pull", "--ff-only"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=120, stdin=subprocess.DEVNULL, env=env)
         out = (r.stdout + r.stderr).strip()
         if r.returncode != 0:
@@ -1059,6 +1120,9 @@ def do_update():
 def restart_app():
     terminal_log("إعادة تشغيل البرنامج بعد التحديث...")
     try:
+        if IS_WIN:  # os.execv على ويندوز لا يستبدل العملية فعلاً
+            subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
+            os._exit(0)
         os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
     except Exception as e:
         terminal_log("تعذرت إعادة التشغيل تلقائياً: %s — شغّله يدوياً." % e)
@@ -1253,6 +1317,32 @@ async function init(){setMode(false,true);try{let r=await fetch('/api/health');l
 </script></body></html>
 """
 
+def model_looks_corrupt(msg):
+    low = str(msg).lower()
+    if "memory" in low: return False
+    return any(k in low for k in ("unexpected eof", "invalid file", "error loading model", "failed to load", "llama runner process",
+                                  "corrupt", "unable to load model", "model failed to load", "http 500"))
+
+def repair_model(exe):
+    """يحذف الموديل التالف (مثلاً بعد انقطاع الكهرباء أثناء التنزيل) ويعيد تنزيله وضبطه."""
+    terminal_log("🛠️ إصلاح الموديل: حذف النسخة التالفة وإعادة تنزيلها...")
+    for n in (tuned_name(MODEL), MODEL):
+        sh([exe, "rm", n])
+    TUNED.pop(MODEL, None)
+    ok = False
+    for attempt in range(1, 5):
+        sh([exe, "pull", MODEL])
+        ok = model_installed()[0]
+        if ok: break
+        terminal_log("لم يكتمل التنزيل (محاولة %d/4)..." % attempt)
+        time.sleep(3)
+    if ok:
+        ensure_tuned(MODEL)
+        terminal_log("✅ تم إصلاح الموديل.")
+    else:
+        terminal_log("❌ تعذر إصلاح الموديل. تأكد من الإنترنت ثم شغّل: python obg_local.py --repair")
+    return ok
+
 def sh(cmd):
     terminal_log("$ " + " ".join(cmd))
     try:
@@ -1261,7 +1351,7 @@ def sh(cmd):
         terminal_log("فشل التنفيذ: %s" % e)
         return 1
 
-def bootstrap():
+def bootstrap(repair=False):
     """تحديث الحزم، تثبيت Ollama، تنزيل الموديل، اختباره. يعيد True إذا كل شي جاهز."""
     if os.environ.get("OBG_SKIP_BOOT") == "1": return True
     if (urllib.parse.urlparse(API_URL).hostname or "") not in ("127.0.0.1", "localhost", "::1"):
@@ -1284,9 +1374,13 @@ def bootstrap():
             if not shutil.which(binary):
                 terminal_log("تثبيت %s..." % pkg)
                 sh(["pkg", "install", "-y", pkg])
-    exe = shutil.which("ollama")
+    exe = find_ollama()
+    if not exe and IS_WIN and shutil.which("winget"):
+        terminal_log("تثبيت Ollama عبر winget (قد يطلب موافقة ويندوز)...")
+        sh(["winget", "install", "-e", "--id", "Ollama.Ollama", "--silent", "--accept-package-agreements", "--accept-source-agreements"])
+        exe = find_ollama()
     if not exe:
-        terminal_log("❌ Ollama غير موجود. في Termux جرّب: termux-change-repo ثم pkg update ثم pkg install ollama. وفي لينكس: https://ollama.com/download")
+        terminal_log("❌ Ollama غير موجود. ويندوز: winget install Ollama.Ollama (أو من https://ollama.com/download) ثم أعد فتح الطرفية. Termux: termux-change-repo ثم pkg install ollama. لينكس: https://ollama.com/download")
         return False
     if shutil.which("termux-wake-lock"):
         sh(["termux-wake-lock"])
@@ -1310,14 +1404,25 @@ def bootstrap():
             terminal_log("❌ تعذر تنزيل الموديل. تأكد من الإنترنت واسم الموديل: " + MODEL)
             return False
         terminal_log("✅ تم تنزيل الموديل.")
+    if repair:
+        repair_model(exe)
     ensure_tuned(MODEL)
     terminal_log("5/6 اختبار الموديل (أول مرة قد يبطئ لأنه يتحمّل في الذاكرة)...")
-    try:
-        out = model_request([{"role": "user", "content": "قل: جاهز"}], None, 2)
-        terminal_log("✅ الموديل يعمل. رده: " + out.strip()[:80])
-    except Exception as e:
-        terminal_log("⚠️ فشل اختبار الموديل: %s" % e)
-        terminal_log("سأفتح الواجهة على أي حال، وتقدر تغيّر الموديل من ☰.")
+    for attempt in (1, 2):
+        try:
+            out = model_request([{"role": "user", "content": "قل: جاهز"}], None, 2)
+            terminal_log("✅ الموديل يعمل. رده: " + out.strip()[:80])
+            break
+        except Exception as e:
+            msg = str(e)
+            terminal_log("⚠️ فشل اختبار الموديل: %s" % msg)
+            if attempt == 1 and not repair and model_looks_corrupt(msg):
+                terminal_log("يبدو أن ملفات الموديل تالفة (مثلاً بعد انقطاع الكهرباء أثناء التشغيل أو التنزيل).")
+                if repair_model(exe): continue
+            elif "memory" in msg.lower():
+                terminal_log("الذاكرة لا تكفي لهذا الموديل: جرّب موديلاً أصغر أو OBG_NUM_CTX=2048.")
+            terminal_log("سأفتح الواجهة على أي حال، وتقدر تغيّر الموديل من ☰.")
+            break
     return True
 
 def open_browser(url):
@@ -1334,20 +1439,86 @@ def open_browser(url):
     except Exception:
         pass
 
+def doctor():
+    """تشخيص كامل يطبع كل شي مهم ويحفظه في doctor.txt لإرساله عند وجود مشكلة."""
+    lines = []
+    def out(x):
+        lines.append(str(x))
+        try: print(x, flush=True)
+        except Exception: pass
+    out("== OBG doctor v%s ==" % VERSION)
+    out("OS: %s | Python %s | %s" % (platform.platform(), platform.python_version(), "Windows" if IS_WIN else ("Termux" if IS_TERMUX else "Linux")))
+    try:
+        du = shutil.disk_usage(str(HOME)); out("Disk free: %.1f GB" % (du.free / 1e9))
+    except Exception:
+        pass
+    out("Work dir: %s" % WORK_DIR)
+    for p in (CONFIG_PATH, Path(str(CONFIG_PATH) + ".bak")):
+        if p.exists():
+            try: json.loads(p.read_text(encoding="utf-8")); out("Config %s: valid" % p.name)
+            except Exception as e: out("Config %s: CORRUPT (%s)" % (p.name, e))
+    out("API url: %s | model: %s" % (API_URL, MODEL))
+    exe = find_ollama()
+    out("Ollama exe: %s" % (exe or "NOT FOUND"))
+    if exe:
+        try:
+            r = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, stdin=subprocess.DEVNULL)
+            out("Ollama version: %s" % (r.stdout + r.stderr).strip()[:120])
+        except Exception as e:
+            out("Ollama version: error %s" % e)
+    alive = ollama_alive()
+    out("Ollama server alive: %s (%s)" % (alive, ollama_base()))
+    if not alive and exe:
+        alive = ensure_ollama(); out("  tried to start it -> %s" % alive)
+    if alive:
+        ok, names = model_installed()
+        out("Installed models: %s" % (", ".join(names) or "none"))
+        out("Target model installed: %s" % ok)
+        t0 = time.time()
+        try:
+            r = model_request([{"role": "user", "content": "Say OK"}], None, 1)
+            out("Test generation OK in %.1fs: %r" % (time.time() - t0, r[:60]))
+        except Exception as e:
+            out("Test generation FAILED: %s" % e)
+            out("  -> if the message mentions load/EOF/runner: run  python obg_local.py --repair")
+    lf = WORK_DIR / "ollama.log"
+    if lf.exists():
+        try:
+            out("--- ollama.log (last lines) ---")
+            for ln in lf.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]: out(ln[:200])
+        except OSError:
+            pass
+    s = socket_mod.socket()
+    try:
+        s.bind((HOST, PORT)); out("Port %s: free" % PORT)
+    except OSError:
+        out("Port %s: BUSY (another copy is running)" % PORT)
+    finally:
+        s.close()
+    try: (WORK_DIR / "doctor.txt").write_text("\n".join(lines), encoding="utf-8"); out("Saved: %s" % (WORK_DIR / "doctor.txt"))
+    except OSError: pass
+    return 0
+
 if __name__ == "__main__":
-    import socket
-    _s = socket.socket()
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if pos and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", pos[0]):
+        MODEL = pos[0]
+    if "--doctor" in flags:
+        sys.exit(doctor())
+    _s = socket_mod.socket()
     try:
         _s.bind((HOST, PORT))
     except OSError:
-        print("[OBG] المنفذ %s مشغول (نسخة ثانية تعمل). أوقفها بـ: pkill -f %s  أو شغّل بمنفذ آخر: OBG_PORT=%s python %s" % (PORT, os.path.basename(sys.argv[0]), PORT + 1, os.path.basename(sys.argv[0])))
+        try:
+            print("[OBG] Port %s is busy (another copy is running). Stop it or use: OBG_PORT=%s python %s" % (PORT, PORT + 1, os.path.basename(sys.argv[0])))
+        except Exception:
+            pass
         sys.exit(1)
     finally:
         _s.close()
-    if len(sys.argv) > 1 and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", sys.argv[1]):
-        MODEL = sys.argv[1]
     terminal_log("%s %s | الموديل: %s" % (APP_NAME, VERSION, MODEL))
-    ready = bootstrap()
+    ready = bootstrap(repair="--repair" in flags)
     url = "http://%s:%s" % (HOST, PORT)
     terminal_log(("6/6 ✅ كل شي جاهز. " if ready else "6/6 ⚠️ شغّلت الواجهة رغم وجود مشكلة. ") + "الموقع: " + url)
     threading.Thread(target=open_browser, args=(url,), daemon=True).start()
